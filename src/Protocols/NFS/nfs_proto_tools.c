@@ -375,8 +375,8 @@ static fattr_xdr_result encode_supported_attrs(XDR *xdr,
 		LogAttrlist(COMPONENT_NFS_V4, NIV_FULL_DEBUG, "attrs ",
 			    args->attrs, false);
 		if (atrib_supported(attr, args->attrs->supported)) {
-			bool __attribute__((unused)) res =
-				set_attribute_in_bitmap(&bits, attr);
+			bool __attribute__((unused))
+			res = set_attribute_in_bitmap(&bits, attr);
 
 			assert(res);
 		}
@@ -439,11 +439,16 @@ static fattr_xdr_result encode_type(XDR *xdr, struct xdr_attrs_args *args)
 
 	switch (args->attrs->type) {
 	case REGULAR_FILE:
-	case EXTENDED_ATTR:
 		file_type = NF4REG; /* Regular file */
+		break;
+	case EXTENDED_ATTR:
+		file_type = NF4NAMEDATTR; /* Named attribute */
 		break;
 	case DIRECTORY:
 		file_type = NF4DIR; /* Directory */
+		break;
+	case ATTR_DIRECTORY:
+		file_type = NF4ATTRDIR; /* Named attribute directory */
 		break;
 	case BLOCK_FILE:
 		file_type = NF4BLK; /* Special File - block device */
@@ -495,6 +500,12 @@ static fattr_xdr_result decode_type(XDR *xdr, struct xdr_attrs_args *args)
 		break;
 	case NF4FIFO:
 		args->attrs->type = FIFO_FILE;
+		break;
+	case NF4ATTRDIR:
+		args->attrs->type = ATTR_DIRECTORY;
+		break;
+	case NF4NAMEDATTR:
+		args->attrs->type = EXTENDED_ATTR;
 		break;
 	default:
 		/* For wanting of a better solution */
@@ -618,7 +629,9 @@ static fattr_xdr_result decode_symlinksupport(XDR *xdr,
  * FATTR4_NAMED_ATTR
  */
 
-/* For this version of the binary, named attributes is not supported */
+/* Whether the object has named attributes. For an FSAL that doesn't report
+ * it per object, whether the filesystem supports them, as before.
+ */
 
 static fattr_xdr_result encode_namedattrsupport(XDR *xdr,
 						struct xdr_attrs_args *args)
@@ -626,7 +639,9 @@ static fattr_xdr_result encode_namedattrsupport(XDR *xdr,
 	struct fsal_export *export;
 	bool_t namedattrsupport = FALSE;
 
-	if (args->data != NULL) {
+	if (FSAL_TEST_MASK(args->attrs->valid_mask, ATTR4_NAMED_ATTR)) {
+		namedattrsupport = args->attrs->named_attr;
+	} else if (args->data != NULL) {
 		export = op_ctx->fsal_export;
 		namedattrsupport =
 			export->exp_ops.fs_supports(export, fso_named_attr);
@@ -824,7 +839,8 @@ static fattr_xdr_result decode_acl(XDR *xdr, struct xdr_attrs_args *args)
 
 	acldata.naces = 0;
 
-	if (!inline_xdr_u_int32_t(xdr, &acldata.naces) || acldata.naces > 4096)
+	if (!inline_xdr_u_int32_t(xdr, &acldata.naces) ||
+	    acldata.naces > NFS4_ACL_MAX_ACES)
 		return FATTR_XDR_FAILED;
 
 	if (acldata.naces == 0)
@@ -865,7 +881,7 @@ static fattr_xdr_result decode_acl(XDR *xdr, struct xdr_attrs_args *args)
 		 * can try to free the stack buffer.
 		 * This fixes the free-nonheap-object build error.
 		 */
-		if (!xdr_utf8string_decode(xdr, &utf8buffer, MAXNAMLEN))
+		if (!xdr_utf8string_decode(xdr, &utf8buffer, MAXNAMLEN, false))
 			goto baderr;
 		for (i = 0; i < FSAL_ACE_SPECIAL_EVERYONE; i++) {
 			if (strcmp(buffer, whostr_2_type_map[i].string) == 0) {
@@ -884,25 +900,23 @@ static fattr_xdr_result decode_acl(XDR *xdr, struct xdr_attrs_args *args)
 		} else {
 			if (IS_FSAL_ACE_GROUP_ID(*ace)) {
 				/* Decode group. */
-				struct gsh_buffdesc gname = {
-					.addr = utf8buffer.utf8string_val,
-					.len = utf8buffer.utf8string_len
-				};
-				if (!name2gid(&gname, &ace->who.gid,
-					      get_anonymous_gid()))
+				if (!name2gid(utf8buffer.utf8string_val,
+					      &ace->who.gid,
+					      get_anonymous_gid())) {
+					args->nfs_status = NFS4ERR_BADOWNER;
 					goto baderr;
+				}
 
 				LogFullDebug(COMPONENT_NFS_V4,
 					     "ACE who.gid = 0x%x",
 					     ace->who.gid);
 			} else { /* Decode user. */
-				struct gsh_buffdesc uname = {
-					.addr = utf8buffer.utf8string_val,
-					.len = utf8buffer.utf8string_len
-				};
-				if (!name2uid(&uname, &ace->who.uid,
-					      get_anonymous_uid()))
+				if (!name2uid(utf8buffer.utf8string_val,
+					      &ace->who.uid,
+					      get_anonymous_uid())) {
+					args->nfs_status = NFS4ERR_BADOWNER;
 					goto baderr;
+				}
 
 				LogFullDebug(COMPONENT_NFS_V4,
 					     "ACE who.uid = 0x%x",
@@ -1117,6 +1131,8 @@ static fattr_xdr_result decode_filehandle(XDR *xdr, struct xdr_attrs_args *args)
 
 	if (args->hdl4 == NULL || args->hdl4->nfs_fh4_val == NULL) {
 		if (!inline_xdr_u_int32_t(xdr, &fhlen))
+			return FATTR_XDR_FAILED;
+		if (fhlen > NFS4_FHSIZE)
 			return FATTR_XDR_FAILED;
 		pos = xdr_getpos(xdr);
 		if (!xdr_setpos(xdr, pos + fhlen))
@@ -1668,7 +1684,6 @@ static fattr_xdr_result decode_owner(XDR *xdr, struct xdr_attrs_args *args)
 {
 	uid_t uid;
 	uint32_t len = 0;
-	struct gsh_buffdesc ownerdesc;
 	void *src_owner;
 	char *owner_buff;
 	unsigned int pos, newpos;
@@ -1698,10 +1713,8 @@ static fattr_xdr_result decode_owner(XDR *xdr, struct xdr_attrs_args *args)
 	owner_buff = alloca(len + 1);
 	memcpy(owner_buff, src_owner, len);
 	owner_buff[len] = '\0';
-	ownerdesc.len = len;
-	ownerdesc.addr = owner_buff;
 
-	if (!name2uid(&ownerdesc, &uid, get_anonymous_uid())) {
+	if (!name2uid(owner_buff, &uid, get_anonymous_uid())) {
 		args->nfs_status = NFS4ERR_BADOWNER;
 		return FATTR_BADOWNER;
 	}
@@ -1726,7 +1739,6 @@ static fattr_xdr_result decode_group(XDR *xdr, struct xdr_attrs_args *args)
 {
 	gid_t gid;
 	uint32_t len = 0;
-	struct gsh_buffdesc groupdesc;
 	void *src_group;
 	char *group_buff;
 	unsigned int pos, newpos;
@@ -1756,10 +1768,8 @@ static fattr_xdr_result decode_group(XDR *xdr, struct xdr_attrs_args *args)
 	group_buff = alloca(len + 1);
 	memcpy(group_buff, src_group, len);
 	group_buff[len] = '\0';
-	groupdesc.len = len;
-	groupdesc.addr = src_group;
 
-	if (!name2gid(&groupdesc, &gid, get_anonymous_gid())) {
+	if (!name2gid(group_buff, &gid, get_anonymous_gid())) {
 		args->nfs_status = NFS4ERR_BADOWNER;
 		return FATTR_BADOWNER;
 	}
@@ -2199,7 +2209,25 @@ static fattr_xdr_result encode_mounted_on_fileid(XDR *xdr,
 static fattr_xdr_result decode_mounted_on_fileid(XDR *xdr,
 						 struct xdr_attrs_args *args)
 {
-	return FATTR_XDR_NOOP;
+	if (!inline_xdr_u_int64_t(xdr, &args->mounted_on_fileid))
+		return FATTR_XDR_FAILED;
+
+	/* The fattr4tab entry has no attrmask, so that mounted_on_fileid is
+	 * reported as supported whatever the FSAL (Ganesha falls back to
+	 * fileid). So the decode loop doesn't set the FSAL attribute in
+	 * valid_mask, and this does.
+	 *
+	 * PROXY_V4 uses this for the attributes its backend server returns.
+	 * SETATTR, OPEN and CREATE refuse mounted_on_fileid before decoding,
+	 * because it is read-only, and CB_GETATTR uses only the change, size
+	 * and times it decodes.
+	 */
+	if (args->attrs != NULL) {
+		args->attrs->mounted_on_fileid = args->mounted_on_fileid;
+		FSAL_SET_MASK(args->attrs->valid_mask, ATTR4_MOUNTED_ON_FILEID);
+	}
+
+	return FATTR_XDR_SUCCESS;
 }
 
 /*
@@ -3707,8 +3735,67 @@ void nfs4_Fattr_Free(fattr4 *fattr)
 	}
 }
 
-void get_mounted_on_fileid(compound_data_t *data, uint64_t *mounted_on_fileid)
+/**
+ * @brief Get the NFSv4 type of an object
+ *
+ * This is obj->type, except for named attributes and their directories: their
+ * obj->type is REGULAR_FILE and DIRECTORY, so the rest of Ganesha handles them
+ * as files and directories, and only their attributes have the real types,
+ * EXTENDED_ATTR and ATTR_DIRECTORY.
+ *
+ * @param[in] obj  The object
+ *
+ * @return Its type.
+ */
+object_file_type_t nfs4_object_type(struct fsal_obj_handle *obj)
 {
+	struct fsal_attrlist attrs;
+	object_file_type_t type = obj->type;
+
+	/* Without named attributes obj->type is the real type, so skip the
+	 * getattrs, which may go all the way to the backend.
+	 */
+	if (!op_ctx->fsal_export->exp_ops.fs_supports(op_ctx->fsal_export,
+						      fso_named_attr))
+		return type;
+
+	fsal_prepare_attrs(&attrs, ATTR_TYPE);
+
+	if (FSAL_IS_SUCCESS(obj->obj_ops->getattrs(obj, &attrs)) &&
+	    FSAL_TEST_MASK(attrs.valid_mask, ATTR_TYPE))
+		type = attrs.type;
+
+	fsal_release_attrs(&attrs);
+
+	return type;
+}
+
+/**
+ * @brief Get the mounted_on_fileid of the current object
+ *
+ * @param[in]  data               Compound request's data
+ * @param[in]  attrs              Attributes of the current object, or NULL
+ * @param[out] mounted_on_fileid  Its mounted_on_fileid
+ */
+void get_mounted_on_fileid(compound_data_t *data,
+			   const struct fsal_attrlist *attrs,
+			   uint64_t *mounted_on_fileid)
+{
+#ifdef USE_MACOS_QUIRKS
+	/* Work around a macOS client bug: macOS uses mounted_on_fileid as the
+	 * inode number of every object, so for the top directory of a mounted
+	 * file system it would get a number from the file system underneath.
+	 * Return fileid in GETATTR instead. READDIR is not affected.
+	 *
+	 * @todo Remove once macOS is fixed.
+	 */
+	if (macos_quirk_applies(
+		    op_ctx->export_perms.macos_quirks.mounted_on_fileid)) {
+		*mounted_on_fileid = data->current_obj->fileid;
+		return;
+	}
+#endif
+
 	PTHREAD_RWLOCK_rdlock(&op_ctx->ctx_export->exp_lock);
 
 	if (data->current_obj == op_ctx->ctx_export->exp_root_obj) {
@@ -3716,10 +3803,14 @@ void get_mounted_on_fileid(compound_data_t *data, uint64_t *mounted_on_fileid)
 		 * mounted_on_fileid and use that.
 		 */
 		*mounted_on_fileid = op_ctx->ctx_export->exp_mounted_on_file_id;
-	} else {
-		/* This is not the root of the current export, just
-		 * use fileid.
+	} else if (attrs != NULL &&
+		   FSAL_TEST_MASK(attrs->valid_mask, ATTR4_MOUNTED_ON_FILEID)) {
+		/* The FSAL gives it. It differs from fileid only for the root
+		 * of a file system.
 		 */
+		*mounted_on_fileid = attrs->mounted_on_fileid;
+	} else {
+		/* The FSAL does not give it, so use fileid. */
 		*mounted_on_fileid = data->current_obj->fileid;
 	}
 
@@ -3800,10 +3891,6 @@ nfsstat4 file_To_Fattr(compound_data_t *data, attrmask_t request_mask,
 #endif /* ENABLE_RFC_ACL */
 	}
 
-	if (attribute_is_set(Bitmap, FATTR4_MOUNTED_ON_FILEID)) {
-		get_mounted_on_fileid(data, &args.mounted_on_fileid);
-	}
-
 	/* Fill in fileid and fsid into args */
 	args.fileid = data->current_obj->fileid;
 	args.fsid = data->current_obj->fsid;
@@ -3849,6 +3936,9 @@ nfsstat4 file_To_Fattr(compound_data_t *data, attrmask_t request_mask,
 		if (FSAL_IS_ERROR(status))
 			return nfs4_Errno_status(status);
 	}
+
+	if (attribute_is_set(Bitmap, FATTR4_MOUNTED_ON_FILEID))
+		get_mounted_on_fileid(data, attr, &args.mounted_on_fileid);
 
 	/* Restore originally requested mask */
 	attr->request_mask = request_mask;
@@ -3966,9 +4056,8 @@ bool xdr_fattr4_encode(XDR *xdrs, struct xdr_attrs_args *args,
 		       args->data->current_obj != NULL) &&
 		      (attribute_to_set != FATTR4_FS_LAYOUT_TYPES) &&
 		      (attribute_to_set != FATTR4_LAYOUT_BLKSIZE)))) {
-			bool __attribute__((unused)) res =
-				set_attribute_in_bitmap(bitmap,
-							attribute_to_set);
+			bool __attribute__((unused))
+			res = set_attribute_in_bitmap(bitmap, attribute_to_set);
 			assert(res);
 			continue;
 		}
@@ -4826,6 +4915,17 @@ int bitmap4_to_attrmask_t(bitmap4 *bitmap4, attrmask_t *mask)
 		LogFullDebug(COMPONENT_NFS_V4, "Request attr %d, name = %s",
 			     attribute_to_set, f4e->name);
 	}
+
+	/* FATTR4_MOUNTED_ON_FILEID has no attrmask, so it is supported even if
+	 * the FSAL does not provide it: fileid is used instead. Only ask the
+	 * FSAL for it if the FSAL provides it. Otherwise MDCACHE would never
+	 * find it in its cache, and would ask the FSAL again every time.
+	 */
+	if (attribute_is_set(bitmap4, FATTR4_MOUNTED_ON_FILEID) &&
+	    (op_ctx->fsal_export->exp_ops.fs_supported_attrs(
+		     op_ctx->fsal_export) &
+	     ATTR4_MOUNTED_ON_FILEID))
+		*mask |= ATTR4_MOUNTED_ON_FILEID;
 
 	return nfs_status;
 }

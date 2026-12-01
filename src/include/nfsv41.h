@@ -82,6 +82,13 @@ typedef struct authsys_parms authsys_parms;
 #define NFS4_MAXFILEOFF 0xfffffffffffffffe
 
 #define BITMAP4_MAPLEN 3
+/* Max bitmap words accepted on the wire; excess above BITMAP4_MAPLEN
+ * is skipped for forward compatibility, but the count itself must be
+ * bounded.
+ */
+#define BITMAP4_XDR_MAXLEN 64
+/* Per-field limit for fattr4 ACL ACE arrays (Coverity / issue #867). */
+#define NFS4_ACL_MAX_ACES 4096
 
 enum nfs_ftype4 {
 	NF4REG = 1,
@@ -3079,7 +3086,8 @@ struct LAYOUTERROR4args {
 	offset4 lea_offset;
 	length4 lea_length;
 	stateid4 lea_stateid;
-	device_error4 lea_errors;
+	u_int lea_errors_len;
+	device_error4 *lea_errors_val;
 };
 typedef struct LAYOUTERROR4args LAYOUTERROR4args;
 
@@ -3089,7 +3097,7 @@ struct LAYOUTERROR4res {
 typedef struct LAYOUTERROR4res LAYOUTERROR4res;
 
 struct io_info4 {
-	uint32_t ii_count;
+	uint64_t ii_count;
 	uint64_t ii_bytes;
 };
 typedef struct io_info4 io_info4;
@@ -3100,6 +3108,7 @@ struct LAYOUTSTATS4args {
 	stateid4 lsa_stateid;
 	io_info4 lsa_read;
 	io_info4 lsa_write;
+	deviceid4 lsa_deviceid;
 	layoutupdate4 lsa_layoutupdate;
 };
 typedef struct LAYOUTSTATS4args LAYOUTSTATS4args;
@@ -3867,6 +3876,13 @@ extern CB_COMPOUND4res *cb_compound_1_svc(CB_COMPOUND4args *, struct svc_req *);
 
 /* the xdr functions */
 
+static inline bool xdr_nfs_opnum4(XDR *xdrs, nfs_opnum4 *objp)
+{
+	if (!inline_xdr_enum(xdrs, (enum_t *)objp))
+		return false;
+	return true;
+}
+
 static inline bool xdr_nfs_ftype4(XDR *xdrs, nfs_ftype4 *objp)
 {
 	if (!inline_xdr_enum(xdrs, (enum_t *)objp))
@@ -3907,6 +3923,15 @@ static inline bool xdr_bitmap4(XDR *xdrs, struct bitmap4 *objp)
  */
 	if (!inline_xdr_u_int(xdrs, &objp->bitmap4_len))
 		return false;
+	/* Reject unbounded bitmaps; still allow modest excess for unknown
+	 * future attributes and discard words beyond BITMAP4_MAPLEN.
+	 */
+	if (objp->bitmap4_len > BITMAP4_XDR_MAXLEN) {
+		LogDebug(COMPONENT_TIRPC, "%s:%u ERROR bitmap4_len %u > max %u",
+			 __func__, __LINE__, objp->bitmap4_len,
+			 BITMAP4_XDR_MAXLEN);
+		return false;
+	}
 	mapsize = MIN(objp->bitmap4_len, BITMAP4_MAPLEN);
 	for (i = 0; i < mapsize; i++)
 		if (!inline_xdr_u_int32_t(xdrs, &map[i]))
@@ -3966,8 +3991,8 @@ static inline bool xdr_nfs_cookie4(XDR *xdrs, nfs_cookie4 *objp)
 
 static inline bool xdr_nfs_fh4(XDR *xdrs, nfs_fh4 *objp)
 {
-	if (!inline_xdr_bytes(xdrs, (char **)&objp->nfs_fh4_val,
-			      &objp->nfs_fh4_len, NFS4_FHSIZE))
+	if (!xdr_bytes_nonempty(xdrs, (char **)&objp->nfs_fh4_val,
+				&objp->nfs_fh4_len, NFS4_FHSIZE))
 		return false;
 	return true;
 }
@@ -4023,7 +4048,7 @@ static inline bool xdr_slotid4(XDR *xdrs, slotid4 *objp)
 }
 
 static inline bool xdr_utf8string_decode(XDR *xdrs, utf8string *objp,
-					 u_int maxsize)
+					 u_int maxsize, bool allow_empty)
 {
 	/* sp is the actual string pointer */
 	bool allocated_locally = false;
@@ -4047,15 +4072,19 @@ static inline bool xdr_utf8string_decode(XDR *xdrs, utf8string *objp,
 		return false;
 	}
 
+	if (size == 0 && !allow_empty) {
+		LogDebug(COMPONENT_TIRPC, "%s:%u ERROR empty string", __func__,
+			 __LINE__);
+		return false;
+	}
+
 	/* only valid size */
 	objp->utf8string_len = (u_int)size;
 
 	/*
-	 * now deal with the actual bytes of the string
+	 * now deal with the actual bytes of the string, an allowed empty
+	 * string still gets a buffer so it is returned as "" and not NULL
 	 */
-	if (!size)
-		return true;
-
 	if (!sp) {
 		sp = (char *)gsh_malloc(size + 1, MEM_COMP_PROTOCOL);
 		allocated_locally = true;
@@ -4094,15 +4123,21 @@ static inline void free_utf8string(utf8string *str)
 }
 
 static inline bool inline_xdr_utf8string(XDR *xdrs, utf8string *objp,
-					 u_int maxsize)
+					 u_int maxsize, bool allow_empty)
 {
 	switch (xdrs->x_op) {
 	case XDR_DECODE:
-		return xdr_utf8string_decode(xdrs, objp, maxsize);
+		return xdr_utf8string_decode(xdrs, objp, maxsize, allow_empty);
 	case XDR_FREE:
 		free_utf8string(objp);
 		return true;
 	default:
+		if (objp->utf8string_len == 0 && !allow_empty) {
+			LogDebug(COMPONENT_TIRPC, "%s:%u ERROR empty string",
+				 __func__, __LINE__);
+			return false;
+		}
+
 		return inline_xdr_bytes(xdrs, &objp->utf8string_val,
 					&objp->utf8string_len, maxsize);
 	}
@@ -4110,7 +4145,13 @@ static inline bool inline_xdr_utf8string(XDR *xdrs, utf8string *objp,
 
 static inline bool xdr_utf8string(XDR *xdrs, utf8string *objp)
 {
-	return inline_xdr_utf8string(xdrs, objp, XDR_STRING_MAXLEN);
+	return inline_xdr_utf8string(xdrs, objp, XDR_STRING_MAXLEN, false);
+}
+
+/* Only for fields where the protocol allows an empty string */
+static inline bool xdr_utf8string_empty_ok(XDR *xdrs, utf8string *objp)
+{
+	return inline_xdr_utf8string(xdrs, objp, XDR_STRING_MAXLEN, true);
 }
 
 static inline bool xdr_utf8str_cis(XDR *xdrs, utf8str_cis *objp)
@@ -4134,16 +4175,17 @@ static inline bool xdr_utf8str_mixed(XDR *xdrs, utf8str_mixed *objp)
 	return true;
 }
 
+/* Empty names must reach the operation so it can return NFS4ERR_INVAL */
 static inline bool xdr_component4(XDR *xdrs, component4 *objp)
 {
-	if (!xdr_utf8str_cs(xdrs, objp))
+	if (!xdr_utf8string_empty_ok(xdrs, objp))
 		return false;
 	return true;
 }
 
 static inline bool xdr_linktext4(XDR *xdrs, linktext4 *objp)
 {
-	if (!xdr_utf8str_cs(xdrs, objp))
+	if (!xdr_utf8string_empty_ok(xdrs, objp))
 		return false;
 	return true;
 }
@@ -4283,7 +4325,8 @@ static inline bool xdr_nfsace4(XDR *xdrs, nfsace4 *objp)
 		return false;
 	if (!xdr_acemask4(xdrs, &objp->access_mask))
 		return false;
-	if (!xdr_utf8str_mixed(xdrs, &objp->who))
+	/* delegation permissions ACEs are sent with an empty who */
+	if (!xdr_utf8string_empty_ok(xdrs, &objp->who))
 		return false;
 	return true;
 }
@@ -4335,9 +4378,10 @@ static inline bool xdr_netaddr4(XDR *xdrs, netaddr4 *objp)
 
 static inline bool xdr_nfs_impl_id4(XDR *xdrs, nfs_impl_id4 *objp)
 {
-	if (!xdr_utf8str_cis(xdrs, &objp->nii_domain))
+	/* informational only, don't reject clients that leave these empty */
+	if (!xdr_utf8string_empty_ok(xdrs, &objp->nii_domain))
 		return false;
-	if (!xdr_utf8str_cs(xdrs, &objp->nii_name))
+	if (!xdr_utf8string_empty_ok(xdrs, &objp->nii_name))
 		return false;
 	if (!xdr_nfstime4(xdrs, &objp->nii_date))
 		return false;
@@ -4682,8 +4726,8 @@ static inline bool xdr_fattr4_rdattr_error(XDR *xdrs, fattr4_rdattr_error *objp)
 static inline bool xdr_fattr4_acl(XDR *xdrs, fattr4_acl *objp)
 {
 	if (!xdr_array(xdrs, (char **)&objp->fattr4_acl_val,
-		       &objp->fattr4_acl_len, XDR_ARRAY_MAXLEN, sizeof(nfsace4),
-		       (xdrproc_t)xdr_nfsace4))
+		       &objp->fattr4_acl_len, NFS4_ACL_MAX_ACES,
+		       sizeof(nfsace4), (xdrproc_t)xdr_nfsace4))
 		return false;
 	return true;
 }
@@ -5206,8 +5250,8 @@ static inline bool xdr_nfs_client_id4(XDR *xdrs, nfs_client_id4 *objp)
 {
 	if (!xdr_verifier4(xdrs, objp->verifier))
 		return false;
-	if (!inline_xdr_bytes(xdrs, (char **)&objp->id.id_val,
-			      (u_int *)&objp->id.id_len, NFS4_OPAQUE_LIMIT))
+	if (!xdr_bytes_nonempty(xdrs, (char **)&objp->id.id_val,
+				(u_int *)&objp->id.id_len, NFS4_OPAQUE_LIMIT))
 		return false;
 	return true;
 }
@@ -5216,9 +5260,9 @@ static inline bool xdr_client_owner4(XDR *xdrs, client_owner4 *objp)
 {
 	if (!xdr_verifier4(xdrs, objp->co_verifier))
 		return false;
-	if (!inline_xdr_bytes(xdrs, (char **)&objp->co_ownerid.co_ownerid_val,
-			      (u_int *)&objp->co_ownerid.co_ownerid_len,
-			      NFS4_OPAQUE_LIMIT))
+	if (!xdr_bytes_nonempty(xdrs, (char **)&objp->co_ownerid.co_ownerid_val,
+				(u_int *)&objp->co_ownerid.co_ownerid_len,
+				NFS4_OPAQUE_LIMIT))
 		return false;
 	return true;
 }
@@ -5227,9 +5271,10 @@ static inline bool xdr_server_owner4(XDR *xdrs, server_owner4 *objp)
 {
 	if (!inline_xdr_u_int64_t(xdrs, &objp->so_minor_id))
 		return false;
-	if (!inline_xdr_bytes(xdrs, (char **)&objp->so_major_id.so_major_id_val,
-			      (u_int *)&objp->so_major_id.so_major_id_len,
-			      NFS4_OPAQUE_LIMIT))
+	if (!xdr_bytes_nonempty(xdrs,
+				(char **)&objp->so_major_id.so_major_id_val,
+				(u_int *)&objp->so_major_id.so_major_id_len,
+				NFS4_OPAQUE_LIMIT))
 		return false;
 	return true;
 }
@@ -5238,9 +5283,9 @@ static inline bool xdr_state_owner4(XDR *xdrs, state_owner4 *objp)
 {
 	if (!xdr_clientid4(xdrs, &objp->clientid))
 		return false;
-	if (!inline_xdr_bytes(xdrs, (char **)&objp->owner.owner_val,
-			      (u_int *)&objp->owner.owner_len,
-			      NFS4_OPAQUE_LIMIT))
+	if (!xdr_bytes_nonempty(xdrs, (char **)&objp->owner.owner_val,
+				(u_int *)&objp->owner.owner_len,
+				NFS4_OPAQUE_LIMIT))
 		return false;
 	return true;
 }
@@ -5677,8 +5722,8 @@ static inline bool xdr_GETXATTR4res(XDR *xdrs, GETXATTR4res *objp)
 		return false;
 	switch (objp->status) {
 	case NFS4_OK:
-		if (!xdr_utf8string(xdrs,
-				    &objp->GETXATTR4res_u.resok4.gxr_value))
+		if (!xdr_utf8string_empty_ok(
+			    xdrs, &objp->GETXATTR4res_u.resok4.gxr_value))
 			return false;
 		break;
 	default:
@@ -5693,7 +5738,7 @@ static inline bool xdr_SETXATTR4args(XDR *xdrs, SETXATTR4args *objp)
 		return false;
 	if (!xdr_component4(xdrs, &objp->sxa_key))
 		return false;
-	if (!xdr_utf8string(xdrs, &objp->sxa_value))
+	if (!xdr_utf8string_empty_ok(xdrs, &objp->sxa_value))
 		return false;
 	return true;
 }
@@ -8149,6 +8194,17 @@ static inline bool xdr_IO_ADVISE4res(XDR *xdrs, IO_ADVISE4res *objp)
 	return true;
 }
 
+static inline bool xdr_device_error4(XDR *xdrs, device_error4 *objp)
+{
+	if (!xdr_deviceid4(xdrs, objp->de_deviceid))
+		return false;
+	if (!xdr_nfsstat4(xdrs, &objp->de_status))
+		return false;
+	if (!xdr_nfs_opnum4(xdrs, &objp->de_opnum))
+		return false;
+	return true;
+}
+
 static inline bool xdr_LAYOUTERROR4args(XDR *xdrs, LAYOUTERROR4args *objp)
 {
 	if (!xdr_offset4(xdrs, &objp->lea_offset))
@@ -8157,11 +8213,9 @@ static inline bool xdr_LAYOUTERROR4args(XDR *xdrs, LAYOUTERROR4args *objp)
 		return false;
 	if (!xdr_stateid4(xdrs, &objp->lea_stateid))
 		return false;
-	if (!xdr_deviceid4(xdrs, objp->lea_errors.de_deviceid))
-		return false;
-	if (!xdr_nfsstat4(xdrs, &objp->lea_errors.de_status))
-		return false;
-	if (!inline_xdr_enum(xdrs, (enum_t *)&objp->lea_errors.de_opnum))
+	if (!xdr_array(xdrs, (char **)&objp->lea_errors_val,
+		       &objp->lea_errors_len, XDR_ARRAY_MAXLEN,
+		       sizeof(device_error4), (xdrproc_t)xdr_device_error4))
 		return false;
 	return true;
 }
@@ -8173,6 +8227,15 @@ static inline bool xdr_LAYOUTERROR4res(XDR *xdrs, LAYOUTERROR4res *objp)
 	return true;
 }
 
+static inline bool xdr_io_info4(XDR *xdrs, io_info4 *objp)
+{
+	if (!xdr_uint64_t(xdrs, &objp->ii_count))
+		return FALSE;
+	if (!xdr_uint64_t(xdrs, &objp->ii_bytes))
+		return FALSE;
+	return TRUE;
+}
+
 static inline bool xdr_LAYOUTSTATS4args(XDR *xdrs, LAYOUTSTATS4args *objp)
 {
 	if (!xdr_offset4(xdrs, &objp->lsa_offset))
@@ -8181,13 +8244,11 @@ static inline bool xdr_LAYOUTSTATS4args(XDR *xdrs, LAYOUTSTATS4args *objp)
 		return false;
 	if (!xdr_stateid4(xdrs, &objp->lsa_stateid))
 		return false;
-	if (!inline_xdr_u_int32_t(xdrs, &objp->lsa_read.ii_count))
+	if (!xdr_io_info4(xdrs, &objp->lsa_read))
 		return false;
-	if (!inline_xdr_u_int64_t(xdrs, &objp->lsa_read.ii_bytes))
+	if (!xdr_io_info4(xdrs, &objp->lsa_write))
 		return false;
-	if (!inline_xdr_u_int32_t(xdrs, &objp->lsa_write.ii_count))
-		return false;
-	if (!inline_xdr_u_int64_t(xdrs, &objp->lsa_write.ii_bytes))
+	if (!xdr_deviceid4(xdrs, objp->lsa_deviceid))
 		return false;
 	if (!xdr_layoutupdate4(xdrs, &objp->lsa_layoutupdate))
 		return false;
@@ -8391,13 +8452,6 @@ static inline bool xdr_CB_OFFLOAD4res(XDR *xdrs, CB_OFFLOAD4res *objp)
 }
 
 /* new operations for NFSv4.1 */
-
-static inline bool xdr_nfs_opnum4(XDR *xdrs, nfs_opnum4 *objp)
-{
-	if (!inline_xdr_enum(xdrs, (enum_t *)objp))
-		return false;
-	return true;
-}
 
 static inline bool xdr_nfs_argop4(XDR *xdrs, nfs_argop4 *objp)
 {
@@ -9095,7 +9149,7 @@ static inline bool xdr_nfs_resop4(XDR *xdrs, nfs_resop4 *objp)
 
 static inline bool xdr_COMPOUND4args(XDR *xdrs, COMPOUND4args *objp)
 {
-	if (!xdr_utf8str_cs(xdrs, &objp->tag))
+	if (!xdr_utf8string_empty_ok(xdrs, &objp->tag))
 		return false;
 	if (!inline_xdr_u_int32_t(xdrs, &objp->minorversion))
 		return false;
@@ -9113,7 +9167,7 @@ static inline bool xdr_COMPOUND4res(XDR *xdrs, COMPOUND4res *objp)
 {
 	if (!xdr_nfsstat4(xdrs, &objp->status))
 		return false;
-	if (!xdr_utf8str_cs(xdrs, &objp->tag))
+	if (!xdr_utf8string_empty_ok(xdrs, &objp->tag))
 		return false;
 	if (!xdr_array(xdrs, (char **)&objp->resarray.resarray_val,
 		       &objp->resarray.resarray_len, XDR_ARRAY_MAXLEN,
@@ -9578,17 +9632,6 @@ static inline bool xdr_ff_layout4(XDR *xdrs, ff_layout4 *objp)
 	return true;
 }
 
-static inline bool xdr_device_error4(XDR *xdrs, device_error4 *objp)
-{
-	if (!xdr_deviceid4(xdrs, objp->de_deviceid))
-		return false;
-	if (!xdr_nfsstat4(xdrs, &objp->de_status))
-		return false;
-	if (!xdr_nfs_opnum4(xdrs, &objp->de_opnum))
-		return false;
-	return true;
-}
-
 static inline bool xdr_ff_ioerr4(XDR *xdrs, ff_ioerr4 *objp)
 {
 	if (!xdr_offset4(xdrs, &objp->ffie_offset))
@@ -9638,15 +9681,6 @@ static inline bool xdr_ff_layoutupdate4(XDR *xdrs, ff_layoutupdate4 *objp)
 	if (!xdr_bool(xdrs, &objp->ffl_local))
 		return false;
 	return true;
-}
-
-static inline bool xdr_io_info4(XDR *xdrs, io_info4 *objp)
-{
-	if (!xdr_uint32_t(xdrs, &objp->ii_count))
-		return FALSE;
-	if (!xdr_uint64_t(xdrs, &objp->ii_bytes))
-		return FALSE;
-	return TRUE;
 }
 
 static inline bool xdr_ff_iostats4(XDR *xdrs, ff_iostats4 *objp)
@@ -10001,7 +10035,7 @@ static inline bool xdr_nfs_cb_resop4(XDR *xdrs, nfs_cb_resop4 *objp)
 
 static inline bool xdr_CB_COMPOUND4args(XDR *xdrs, CB_COMPOUND4args *objp)
 {
-	if (!xdr_utf8str_cs(xdrs, &objp->tag))
+	if (!xdr_utf8string_empty_ok(xdrs, &objp->tag))
 		return false;
 	if (!inline_xdr_u_int32_t(xdrs, &objp->minorversion))
 		return false;
@@ -10018,7 +10052,7 @@ static inline bool xdr_CB_COMPOUND4res(XDR *xdrs, CB_COMPOUND4res *objp)
 {
 	if (!xdr_nfsstat4(xdrs, &objp->status))
 		return false;
-	if (!xdr_utf8str_cs(xdrs, &objp->tag))
+	if (!xdr_utf8string_empty_ok(xdrs, &objp->tag))
 		return false;
 	if (!xdr_array(xdrs, (char **)&objp->resarray.resarray_val,
 		       &objp->resarray.resarray_len, XDR_ARRAY_MAXLEN,

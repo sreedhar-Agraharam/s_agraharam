@@ -70,6 +70,10 @@ bool nsm_connect(void)
 		return false;
 	}
 
+	/* nsm_notify_thread may already have stored this. SM_NOTIFY
+	 * keeps its own copy, so the previous string can be released.
+	 */
+	gsh_free(nodename, MEM_COMP_PROTOCOL);
 	nodename = gsh_strdup(utsname.nodename, MEM_COMP_PROTOCOL);
 
 	nsm_clnt = clnt_ncreate("localhost", SM_PROG, SM_VERS, "tcp");
@@ -347,7 +351,11 @@ bool nlm_unmonitor(state_nlm_client_t *host)
 		info.client_name = host->slc_nlm_caller_name;
 		info.client_address = host->slc_client_addr;
 		info.server_address = host->slc_server_addr;
-		info.nconf = host->slc_nconf;
+		/* Must match the UDP netid used by nlm_monitor() */
+		if (info.client_address.ss_family == AF_INET)
+			info.nconf = netconfig_udpv4;
+		else
+			info.nconf = netconfig_udpv6;
 
 		if (!admin_shutdown)
 			return nlm_rm_entry(&info);
@@ -522,18 +530,18 @@ void req_call_init(struct local_nlm_info *info);
 void fill_forward_sm_notify(nfs_arg_t *arg, struct svc_req *req,
 			    sockaddr_t *peer)
 {
-	struct local_nlm_info *info = gsh_calloc(1, sizeof(*info),
-						 MEM_COMP_PROTOCOL);
+	struct local_nlm_info *info =
+		gsh_calloc(1, sizeof(*info), MEM_COMP_PROTOCOL);
 	sockaddr_t *local = svc_getrpclocal(req->rq_xprt);
 	struct display_buffer dspbuf;
 
 	info->mem_comp = MEM_COMP_PROTOCOL;
-	info->client_name = gsh_strdup(arg->notify_args.my_name,
-				       info->mem_comp);
+	info->client_name =
+		gsh_strdup(arg->notify_args.my_name, info->mem_comp);
 	info->nsm_state = arg->notify_args.state;
 	info->client_address = *peer;
-	info->client_address_str = gsh_calloc(SOCK_NAME_MAX, sizeof(char),
-					      info->mem_comp);
+	info->client_address_str =
+		gsh_calloc(SOCK_NAME_MAX, sizeof(char), info->mem_comp);
 	info->recovery_type = NSM_FORWARD_NOTIFY;
 	/* If NSM_Port was configured, it is expected to be the same for all
 	 * cluster members. Otherwise, the default is 0 which is the right
@@ -551,8 +559,8 @@ void fill_forward_sm_notify(nfs_arg_t *arg, struct svc_req *req,
 	display_sockip(&dspbuf, &info->client_address);
 
 	info->server_address = *local;
-	info->server_address_str = gsh_calloc(SOCK_NAME_MAX, sizeof(char),
-					      info->mem_comp);
+	info->server_address_str =
+		gsh_calloc(SOCK_NAME_MAX, sizeof(char), info->mem_comp);
 
 	dspbuf.b_size = SOCK_NAME_MAX;
 	dspbuf.b_current = info->server_address_str;
@@ -637,7 +645,7 @@ int smmon_proc_notify(nfs_arg_t *arg, struct svc_req *req, nfs_res_t *res)
 		 */
 		LogFullDebug(COMPONENT_NLM, "Starting cleanup");
 		state_status = state_nlm_notify(nsm_client, true,
-						arg->notify_args.state);
+						arg->notify_args.state, NULL);
 
 		if (state_status != STATE_SUCCESS) {
 			/** @todo FSF: Deal with error
@@ -980,9 +988,11 @@ error:
 /*******************************************************************************
  * @brief Ganesha restart send SM_NOTIFY
  *
- * @param[in]  arg    Ignored
- * @param[in]  req    Ignored
- * @param[out] res    Ignored
+ * Drive one recovered entry through the PORTMAP lookup of the client's
+ * status monitor and then the SM_NOTIFY call. Called again from the RPC
+ * callback until the notification has been sent.
+ *
+ * @param[in] info The recovered NLM client or forwarded notify entry
  */
 
 void send_sm_notify(struct local_nlm_info *info)
@@ -1007,6 +1017,17 @@ void send_sm_notify(struct local_nlm_info *info)
 		/* Very first time processing this local_nlm_info. */
 		LogFullDebug(COMPONENT_NLM, "Init info %p", info);
 		req_call_init(info);
+
+		/* Keep a private copy of nodename now, while the notify
+		 * thread still holds it. SM_NOTIFY is only built after the
+		 * async PORTMAP reply; by then nsm_notify_thread() may have
+		 * freed nodename (it does when no external statd was ever
+		 * connected, i.e. with Internal_statd), which left my_name
+		 * NULL and failed XDR encoding ("missing string pointer").
+		 */
+		if (info->recovery_type == NLM_CLIENT_ENTRY &&
+		    my_id->my_name == NULL && nodename != NULL)
+			my_id->my_name = gsh_strdup(nodename, info->mem_comp);
 	}
 
 	if (info->info_port == 0 || info->info_port == PMAPPORT) {
@@ -1081,8 +1102,21 @@ void send_sm_notify(struct local_nlm_info *info)
 		info->xres = (xdrproc_t)xdr_void;
 
 		if (info->recovery_type == NLM_CLIENT_ENTRY) {
-			info->args.notify_args.my_name = nodename;
-			info->args.notify_args.state = recov_nsm_state;
+			/* Normally copied at init above; copy here only if
+			 * nodename was not set yet then.
+			 * local_nlm_info_free() releases my_id->my_name.
+			 */
+			if (my_id->my_name == NULL && nodename != NULL)
+				my_id->my_name =
+					gsh_strdup(nodename, info->mem_comp);
+			info->args.notify_args.my_name = my_id->my_name;
+			/* SM_NOTIFY carries our new state number.
+			 * recov_nsm_state is the state read back from the
+			 * recovery database (before this restart); a client
+			 * that already knows it (e.g. 0 on the first restart)
+			 * treats the notify as stale and does not reclaim.
+			 */
+			info->args.notify_args.state = cur_nsm_state;
 		} else if (info->recovery_type == NSM_FORWARD_NOTIFY) {
 			/* Now send SM_NOTIFY */
 			info->args.notify_args.my_name = info->client_name;
@@ -1254,6 +1288,14 @@ void *nsm_notify_thread(void *unused)
 		send_local_nlm_info(info);
 	}
 
+	/* nsm_disconnect() frees nodename when it drops nsm_clnt. This
+	 * thread allocated the name itself when statd was never connected.
+	 */
+	if (nsm_clnt == NULL && nodename != NULL) {
+		gsh_free(nodename, MEM_COMP_PROTOCOL);
+		nodename = NULL;
+	}
+
 	/* All done, drop the mutex and exit. */
 	PTHREAD_MUTEX_unlock(&nsm_mutex);
 
@@ -1265,6 +1307,10 @@ void process_local_nlm_info(void)
 {
 	int rc;
 	pthread_attr_t attr_thr;
+
+	/* No internal NSM notification work when internal statd is disabled. */
+	if (!NFS_pcp.internal_statd)
+		return;
 
 	/* Keep the nsm_notify_thread running if we have cluster members
 	 * identified to forward SM_NOTIFY to.

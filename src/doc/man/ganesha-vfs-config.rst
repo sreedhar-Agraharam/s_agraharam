@@ -46,11 +46,22 @@ VFS {}
 
 **maxwrite(uint64, range 512 to 64*1024*1024, default 64*1024*1024)**
 
-**umask(mode, range 0 to 0777, default 0)**
+**umask(mode, range 0 to 07777, default 0)**
 
 **auth_xdev_export(bool, default false)**
 
 **only_one_user(bool, default false)**
+
+**named_attr(bool, default false)**
+    Support NFSv4 named attributes (OPENATTR). Each one is stored as a
+    "user." extended attribute: the named attribute "foo" is the extended
+    attribute "user.foo". A value can be at most the file system's
+    extended attribute size (64 KiB on Linux). Linux only: elsewhere
+    OPENATTR returns NFS4ERR_NOTSUPP.
+
+macOS clients also need macOS_quirk_named_attr_NVERIFY and
+macOS_quirk_named_attr_truncate in CLIENT blocks: see
+:doc:`ganesha-export-config <ganesha-export-config>`\(8).
 
 See also
 ==============================

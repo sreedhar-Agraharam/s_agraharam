@@ -319,9 +319,14 @@ static fsal_status_t fetch_attrs(struct vfs_fsal_obj_handle *myself, int my_fd,
 	case SOCKET_FILE:
 	case CHARACTER_FILE:
 	case BLOCK_FILE:
-		retval = fstatat(my_fd, myself->u.unopenable.name, &stat,
-				 AT_SYMLINK_NOFOLLOW);
-		func = "fstatat";
+		if (vfs_supports_special_file_handles()) {
+			retval = vfs_stat_by_handle(my_fd, &stat);
+			func = "vfs_stat_by_handle";
+		} else {
+			retval = fstatat(my_fd, myself->u.unopenable.name,
+					 &stat, AT_SYMLINK_NOFOLLOW);
+			func = "fstatat";
+		}
 		break;
 
 	case REGULAR_FILE:
@@ -344,6 +349,7 @@ static fsal_status_t fetch_attrs(struct vfs_fsal_obj_handle *myself, int my_fd,
 
 	case NO_FILE_TYPE:
 	case EXTENDED_ATTR:
+	case ATTR_DIRECTORY:
 		/* Caught during open with EINVAL */
 		break;
 	}
@@ -371,6 +377,9 @@ static fsal_status_t fetch_attrs(struct vfs_fsal_obj_handle *myself, int my_fd,
 	* not be the device major/minor from stat.
 	*/
 	attrs->fsid = myself->obj_handle.fs->fsid;
+	fsal_fs_set_mounted_on_fileid(myself->obj_handle.fs, attrs);
+
+	vfs_get_named_attr(my_fd, NULL, attrs);
 
 	if (myself->sub_ops && myself->sub_ops->getattrs) {
 		status = myself->sub_ops->getattrs(myself, my_fd,
@@ -533,7 +542,6 @@ static fsal_status_t vfs_open2_by_handle(struct fsal_obj_handle *obj_hdl,
 				     attrs.filesize);
 
 			if (createmode >= FSAL_EXCLUSIVE &&
-			    createmode != FSAL_EXCLUSIVE_9P &&
 			    !check_verifier_attrlist(&attrs, verifier,
 						     obj_hdl->fs->trunc_verif)) {
 				/* Verifier didn't match, return EEXIST */
@@ -830,6 +838,15 @@ fsal_status_t vfs_open2(struct fsal_obj_handle *obj_hdl, struct state_t *state,
 		goto direrr;
 	}
 
+	if ((posix_flags & O_CREAT) != 0) {
+		retval = vfs_sync_dir(myself);
+		if (retval != 0) {
+			close(fd);
+			status = posix2fsal_status(retval);
+			goto direrr;
+		}
+	}
+
 	LogFullDebug(COMPONENT_FSAL, "Opened fd=%d for file %s", fd, name);
 
 	/* Check HSM status */
@@ -1013,6 +1030,9 @@ retry_attr:
 		* not be the device major/minor from stat.
 		*/
 		attrs_out->fsid = myself->obj_handle.fs->fsid;
+		fsal_fs_set_mounted_on_fileid(myself->obj_handle.fs, attrs_out);
+
+		vfs_get_named_attr(dir_fd, name, attrs_out);
 	}
 
 	LogFullDebug(COMPONENT_FSAL, "Closing Opened dir fd %d", dir_fd);
@@ -1034,9 +1054,13 @@ retry_attr:
 fileerr:
 
 	/* hdl->u.file.fd will be close in obj_ops->release */
-	if (my_fd == &hdl->u.file.fd) {
+	if (hdl == NULL || my_fd != &hdl->u.file.fd) {
 		LogFullDebug(COMPONENT_FSAL, "Closing Opened fd %d", fd);
 		close(fd);
+		if (my_fd != NULL) {
+			my_fd->fd = -1;
+			my_fd->fsal_fd.openflags = FSAL_O_CLOSED;
+		}
 	}
 
 	if (*new_obj) {
@@ -1083,7 +1107,7 @@ fsal_openflags_t vfs_status2(struct fsal_obj_handle *obj_hdl,
  * thus should only be called with a share state. The st_lock must be held.
  *
  * This MAY be used to open a file the first time if there is no need for
- * open by name or create semantics. One example would be 9P lopen.
+ * open by name or create semantics.
  *
  * @param[in] obj_hdl     File on which to operate
  * @param[in] state       state_t to use for this operation
@@ -1188,6 +1212,7 @@ fsal_status_t find_fd(struct fsal_fd **out_fd, struct fsal_obj_handle *obj_hdl,
 
 	case NO_FILE_TYPE:
 	case EXTENDED_ATTR:
+	case ATTR_DIRECTORY:
 		return posix2fsal_status(EINVAL);
 	}
 
@@ -1400,10 +1425,10 @@ void vfs_write2(struct fsal_obj_handle *obj_hdl, bool bypass,
 	if (write_arg->fsal_stable) {
 		retval = fsync(my_fd->fd);
 		if (retval == -1) {
-			status2 = posix2fsal_status(errno);
+			status = posix2fsal_status(errno);
 			write_arg->fsal_stable = false;
 			LogFullDebug(COMPONENT_FSAL, "fsync returned %s",
-				     fsal_err_txt(status2));
+				     fsal_err_txt(status));
 		}
 	}
 
@@ -1932,6 +1957,26 @@ fsal_status_t vfs_getattr2(struct fsal_obj_handle *obj_hdl,
 		goto out;
 	}
 
+	if (vfs_unopenable_type(obj_hdl->type) &&
+	    vfs_supports_special_file_handles()) {
+		fsal_errors_t fsal_error = ERR_FSAL_NO_ERROR;
+		int fd;
+
+		/* A handle reconstructed from the wire has no parent or name.
+		 * Read metadata through the object handle, without activating
+		 * the socket or device or depending on a remembered pathname.
+		 */
+		fd = vfs_open_by_handle(obj_hdl->fs, myself->handle,
+					O_PATH | O_NOACCESS | O_NOFOLLOW,
+					&fsal_error);
+		if (fd < 0)
+			return fsalstat(fsal_error, -fd);
+
+		status = fetch_attrs(myself, fd, attrs);
+		close(fd);
+		return status;
+	}
+
 #ifdef __FreeBSD__
 	if (obj_hdl->type == SYMBOLIC_LINK)
 		goto fetch;
@@ -2323,8 +2368,7 @@ fsal_status_t vfs_close2(struct fsal_obj_handle *obj_hdl, struct state_t *state)
 	myself = container_of(obj_hdl, struct vfs_fsal_obj_handle, obj_handle);
 
 	if (state->state_type == STATE_TYPE_SHARE ||
-	    state->state_type == STATE_TYPE_NLM_SHARE ||
-	    state->state_type == STATE_TYPE_9P_FID) {
+	    state->state_type == STATE_TYPE_NLM_SHARE) {
 		/* This is a share state, we must update the share counters */
 		update_share_counters_locked(obj_hdl, &myself->u.file.share,
 					     my_fd->fsal_fd.openflags,
@@ -2380,6 +2424,10 @@ fsal_status_t vfs_copy_file_range(struct fsal_obj_handle *src_hdl,
 	off_t d_off = (off_t)dst_off;
 	ssize_t rc;
 	fsal_status_t status, status2;
+
+	/* Copying into a named attribute is not supported */
+	if (vfs_is_attr_obj(dst_hdl))
+		return fsalstat(ERR_FSAL_XDEV, 0);
 
 	/* Acquire src fd — reuses the state's existing fd when src_state is
 	 * an OPEN state, otherwise opens a temporary fd.  bypass=true because

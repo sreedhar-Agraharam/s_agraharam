@@ -24,6 +24,7 @@ Requires: openSUSE-release
 # % bcond_with means you add a "--with" option, default = without this feature
 # % bcond_without adds a"--without" so the feature is enabled by default
 
+%{!?name: %global name nfs-ganesha}
 @BCOND_NULLFS@ nullfs
 %global use_fsal_null %{on_off_switch nullfs}
 
@@ -60,9 +61,6 @@ Requires: openSUSE-release
 @BCOND_STATD@ statd
 %global internal_statd %{on_off_switch statd}
 
-
-@BCOND_9P@ 9P
-%global use_9P %{on_off_switch 9P}
 
 @BCOND_SAUNAFS@ saunafs
 %global use_fsal_saunafs %{on_off_switch saunafs}
@@ -116,6 +114,9 @@ Requires: openSUSE-release
 @BCOND_TLS@ tls
 %global use_tls %{on_off_switch tls}
 
+@BCOND_PRIO_INHERIT@ prio_inherit
+%global use_prio_inherit %{on_off_switch prio_inherit}
+
 @BCOND_OPENSSL@ openssl
 %global use_openssl %{on_off_switch openssl}
 
@@ -144,7 +145,7 @@ Requires: openSUSE-release
 
 %define sourcename @CPACK_SOURCE_PACKAGE_FILE_NAME@
 
-Name:		nfs-ganesha
+Name:		%{name}
 Version:	@GANESHA_BASE_VERSION@
 Release:	%{dev_version}%{?dist}
 Summary:	NFS-Ganesha is a NFS Server running in user space
@@ -245,29 +246,19 @@ Requires(pre): /usr/sbin/useradd
 Requires(pre): /usr/sbin/groupadd
 
 %if ( 0%{?fedora} >= 30 || 0%{?rhel} >= 8 )
-Requires: nfs-ganesha-selinux = %{version}-%{release}
+Requires: %{name}-selinux = %{version}-%{release}
 %endif
 
 %if %{with monitoring}
-Requires:	nfs-ganesha-monitoring
+Requires:	%{name}-monitoring
 %endif
 
 # Use CMake variables
 
 %description
-nfs-ganesha : NFS-GANESHA is a NFS Server running in user space.
+%{name} : NFS-GANESHA is a NFS Server running in user space.
 It comes with various back-end modules (called FSALs) provided as
  shared objects to support different file systems and name-spaces.
-
-%if %{with 9P}
-%package mount-9P
-Summary: a 9p mount helper
-Group: Applications/System
-
-%description mount-9P
-This package contains the mount.9P script that clients can use
-to simplify mounting to NFS-GANESHA. This is a 9p mount helper.
-%endif
 
 %if %{with monitoring}
 %package monitoring
@@ -284,7 +275,7 @@ in Prometheus format.
 Summary: The NFS-GANESHA VFS FSAL
 Group: Applications/System
 BuildRequires: libattr-devel
-Requires: nfs-ganesha = %{version}-%{release}
+Requires: %{name} = %{version}-%{release}
 
 %description vfs
 This package contains a FSAL shared object to
@@ -294,7 +285,7 @@ be used with NFS-Ganesha to support VFS based filesystems
 Summary: The NFS-GANESHA PROXY_V4 FSAL
 Group: Applications/System
 BuildRequires: libattr-devel
-Requires: nfs-ganesha = %{version}-%{release}
+Requires: %{name} = %{version}-%{release}
 
 %description proxy-v4
 This package contains a FSAL shared object to
@@ -304,7 +295,7 @@ be used with NFS-Ganesha to support PROXY_V4 based filesystems
 Summary: The NFS-GANESHA PROXY_V3 FSAL
 Group: Applications/System
 BuildRequires: libattr-devel
-Requires: nfs-ganesha = %{version}-%{release}
+Requires: %{name} = %{version}-%{release}
 
 %description proxy-v3
 This package contains a FSAL shared object to
@@ -366,7 +357,7 @@ Summary: The NFS-GANESHA library for use with LTTng
 Group: Applications/System
 BuildRequires: lttng-ust-devel >= 2.3
 BuildRequires: lttng-tools-devel >= 2.3
-Requires: nfs-ganesha = %{version}-%{release}, lttng-tools >= 2.3,  lttng-ust >= 2.3
+Requires: %{name} = %{version}-%{release}, lttng-tools >= 2.3,  lttng-ust >= 2.3
 
 %description lttng
 This package contains the libganesha_trace.so library. When preloaded
@@ -377,7 +368,7 @@ to the ganesha.nfsd server, it makes it possible to trace using LTTng.
 %package rados-grace
 Summary: The NFS-GANESHA command for managing the RADOS grace database
 Group: Applications/System
-Requires: nfs-ganesha = %{version}-%{release}
+Requires: %{name} = %{version}-%{release}
 
 %description rados-grace
 This package contains the ganesha-rados-grace tool for interacting with the
@@ -390,7 +381,7 @@ recovery state.
 %package rados-urls
 Summary: The NFS-GANESHA library for use with RADOS URLs
 Group: Applications/System
-Requires: nfs-ganesha = %{version}-%{release}
+Requires: %{name} = %{version}-%{release}
 
 %description rados-urls
 This package contains the libganesha_rados_urls library used for
@@ -405,7 +396,7 @@ handling RADOS URL configurations.
 %package nullfs
 Summary: The NFS-GANESHA NULLFS Stackable FSAL
 Group: Applications/System
-Requires: nfs-ganesha = %{version}-%{release}
+Requires: %{name} = %{version}-%{release}
 
 %description nullfs
 This package contains a Stackable FSAL shared object to
@@ -417,10 +408,10 @@ be used with NFS-Ganesha. This is mostly a template for future (more sophisticat
 %package mem
 Summary: The NFS-GANESHA Memory backed testing FSAL
 Group: Applications/System
-Requires: nfs-ganesha = %{version}-%{release}
+Requires: %{name} = %{version}-%{release}
 
 %description mem
-This package contains a FSAL shared object to be used with NFS-Ganesha.  This
+This package contains a FSAL shared object to be used with NFS-Ganesha. This
 is used for speed and latency testing.
 %endif
 
@@ -429,7 +420,7 @@ is used for speed and latency testing.
 %package gpfs
 Summary: The NFS-GANESHA GPFS FSAL
 Group: Applications/System
-Requires: nfs-ganesha = %{version}-%{release}
+Requires: %{name} = %{version}-%{release}
 
 %description gpfs
 This package contains a FSAL shared object to
@@ -441,7 +432,7 @@ be used with NFS-Ganesha to support GPFS backend
 %package ceph
 Summary: The NFS-GANESHA CephFS FSAL
 Group: Applications/System
-Requires:	nfs-ganesha = %{version}-%{release}
+Requires:	%{name} = %{version}-%{release}
 BuildRequires:	libcephfs-devel >= 10.2.0
 
 %description ceph
@@ -454,7 +445,7 @@ be used with NFS-Ganesha to support CephFS
 %package rgw
 Summary: The NFS-GANESHA Ceph RGW FSAL
 Group: Applications/System
-Requires:	nfs-ganesha = %{version}-%{release}
+Requires:	%{name} = %{version}-%{release}
 BuildRequires:	librgw-devel >= 10.2.0
 
 %description rgw
@@ -467,7 +458,7 @@ be used with NFS-Ganesha to support Ceph RGW
 %package xfs
 Summary: The NFS-GANESHA XFS FSAL
 Group: Applications/System
-Requires:	nfs-ganesha = %{version}-%{release}
+Requires:	%{name} = %{version}-%{release}
 BuildRequires:	libattr-devel xfsprogs-devel
 
 %description xfs
@@ -482,7 +473,7 @@ Summary: The NFS-GANESHA LUSTRE FSAL
 Group: Applications/System
 BuildRequires: libattr-devel
 BuildRequires: lustre-client
-Requires: nfs-ganesha = %{version}-%{release}
+Requires: %{name} = %{version}-%{release}
 Requires: lustre-client
 
 %description lustre
@@ -495,7 +486,7 @@ be used with NFS-Ganesha to support LUSTRE based filesystems
 %package kvsfs
 Summary: The NFS-GANESHA KVSFS FSAL
 Group: Applications/System
-Requires:       nfs-ganesha = %{version}-%{release}
+Requires:       %{name} = %{version}-%{release}
 Requires:	libkvsns >= 1.2.0
 BuildRequires:  libkvsns-devel >= 1.2.0
 
@@ -509,7 +500,7 @@ be used with NFS-Ganesha to support KVSFS/libkvsns
 %package gluster
 Summary: The NFS-GANESHA GLUSTER FSAL
 Group: Applications/System
-Requires:	nfs-ganesha = %{version}-%{release}
+Requires:	%{name} = %{version}-%{release}
 BuildRequires:        libgfapi-devel >= 7.0
 BuildRequires:        libattr-devel
 
@@ -523,7 +514,7 @@ be used with NFS-Ganesha to support Gluster
 %package saunafs
 Summary: The NFS-GANESHA SAUNAFS FSAL
 Group: Applications/System
-Requires:       nfs-ganesha = %{version}-%{release}
+Requires:       %{name} = %{version}-%{release}
 
 %description saunafs
 This package contains a FSAL shared object to
@@ -536,7 +527,7 @@ be used with NFS-Ganesha to support SAUNAFS
 Summary: The NFS-GANESHA SELINUX targeted policy
 Group: Applications/System
 BuildArch:	noarch
-Requires:	nfs-ganesha = %{version}-%{release}
+Requires:	%{name} = %{version}-%{release}
 BuildRequires: selinux-policy-devel
 %{?selinux_requires}
 
@@ -624,7 +615,6 @@ Development headers and auxiliary files for developing with %{name}.
 	-DUSE_GNUTLS=%{use_gnutls}                      \
 	-DENABLE_CLUSTER_QOS=%{use_cluster_qos}                         \
 	-DLEGACY_METRICS=%{legacy_metrics}		\
-	-DUSE_9P_RDMA=%{use_rdma}			\
 	-DUSE_LTTNG=%{use_lttng}			\
 	-DUSE_UNWIND=%{use_unwind}			\
 	-DUSE_UNWIND_ENRICHED_BT=%{use_unwind_enriched_bt}    \
@@ -636,7 +626,6 @@ Development headers and auxiliary files for developing with %{name}.
 	-DUSE_FSAL_PROXY_V4=ON				\
 	-DUSE_DBUS=ON					\
 	-DINTERNAL_STATD=%{internal_statd} 		\
-	-DUSE_9P=%{use_9P}				\
 	-DDISTNAME_HAS_GIT_DATA=OFF			\
 	-DUSE_MAN_PAGE=%{use_man_page}                  \
 	-DRPCBIND=%{use_rpcbind}			\
@@ -677,9 +666,6 @@ install -m 644 config_samples/logrotate_ganesha	%{buildroot}%{_sysconfdir}/logro
 install -m 644 scripts/ganeshactl/org.ganesha.nfsd.conf	%{buildroot}%{_sysconfdir}/dbus-1/system.d
 install -m 755 scripts/nfs-ganesha-config.sh %{buildroot}%{_libexecdir}/ganesha
 install -m 755 scripts/gen_ctdb_epoch.py %{buildroot}%{_libexecdir}/ganesha/
-%if %{with 9P}
-install -m 755 tools/mount.9P	%{buildroot}%{_sbindir}/mount.9P
-%endif
 
 install -m 644 config_samples/vfs.conf %{buildroot}%{_sysconfdir}/ganesha
 
@@ -850,14 +836,6 @@ exit 0
 %{_libdir}/libganesha_rados_urls.so*
 %endif
 
-%if %{with 9P}
-%files mount-9P
-%{_sbindir}/mount.9P
-%if %{with man_page}
-%{_mandir}/*/ganesha-9p-config.8.gz
-%endif
-%endif
-
 %if %{with monitoring}
 %files monitoring
 %{_libdir}/libganesha_monitoring*
@@ -1016,13 +994,6 @@ exit 0
 %{_bindir}/manage_exports
 %{_bindir}/manage_logger
 %{_bindir}/ganeshactl
-%if %{with 9P}
-%{_bindir}/client_stats_9pOps
-%{_bindir}/export_stats_9pOps
-%else
-%exclude %{_bindir}/client_stats_9pOps
-%exclude %{_bindir}/export_stats_9pOps
-%endif
 %endif
 %{_bindir}/fake_recall
 %{_bindir}/get_clientids

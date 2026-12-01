@@ -34,7 +34,7 @@ Access_Type(enum, default None)
 
 Protocols(enum list, default none)
     Possible values:
-        3, 4, NFS3, NFS4, V3, V4, NFSv3, NFSv4, 9P
+        3, 4, NFS3, NFS4, V3, V4, NFSv3, NFSv4
 
 Transports(enum list, values [UDP, TCP, RDMA], default [UDP, TCP])
 
@@ -109,6 +109,32 @@ plus:
 HA_Proxy_Protocol(enum, default any)
     Possible values:
         with_ha_proxy, without_ha_proxy, any
+
+macOS_quirk_named_attr_NVERIFY(bool, default false)
+    Works around a macOS bug: macOS reads an extended attribute with
+    NVERIFY and READ, and can panic handling the reply. When set, NVERIFY
+    of a named attribute fails with NFS4ERR_NOTSUPP, so macOS reads the
+    value normally.
+
+macOS_quirk_named_attr_truncate(bool, default false)
+    Works around a macOS bug: when it overwrites an existing extended
+    attribute, macOS forgets to truncate it, so a shorter value leaves the
+    end of the old one. When set, opening a named attribute for writing
+    truncates it, except com.apple.ResourceFork.
+
+macOS_quirk_mounted_on_fileid(bool, default false)
+    Works around a macOS bug: RFC 8881 says stat() returns fileid and only
+    readdir() returns mounted_on_fileid, but macOS uses mounted_on_fileid
+    for both. So stat() of the top directory of a mounted file system gives
+    the inode number of the directory it is mounted on, which a file inside
+    can also have, and du reports a cycle. When set, GETATTR returns fileid
+    as mounted_on_fileid. READDIR is unchanged.
+
+The macOS quirks are not standard NFS behaviour. They exist only if Ganesha
+is built with the CMake option USE_MACOS_QUIRKS, which is off by default,
+and can only be set in CLIENT blocks. By default they apply only to macOS
+clients: see macOS_quirks_only_for_macOS_clients in
+:doc:`ganesha-core-config <ganesha-core-config>`\(8).
 
 Clients(client list, empty)
     Client list entries can take on one of the following forms. This parameter
@@ -283,6 +309,23 @@ MaxOffsetRead (INT64_MAX)
     Maximum file offset that may be read
     Range is 512 to UINT64_MAX
 
+Force_Create_Mode(mode, range 0 to 07777, default 0)
+    Mode bits added to every new regular file, as Samba's "force create
+    mode". While not 0, SETATTR can change only a file's execute bits, if
+    permitted by Create_Mask. See DISCUSSION.
+
+Force_Directory_Mode(mode, range 0 to 07777, default 0)
+    The same as Force_Create_Mode, for new directories.
+
+Create_Mask(mode, range 0 to 07777, default 07777)
+    Mode bits a new regular file can keep, as Samba's "create mask". The
+    other bits are cleared before Force_Create_Mode is applied. While not
+    07777, SETATTR can change only a file's execute bits, if permitted by
+    the mask. See DISCUSSION.
+
+Directory_Mask(mode, range 0 to 07777, default 07777)
+    The same as Create_Mask, for new directories.
+
 DisableReaddirPlus(bool, default false)
 
 DisableDirChaching(bool, default false)
@@ -305,6 +348,12 @@ Disable_ACL(bool, default false)
     Disable_ACL is processed at create_export time currently
     which makes it effectively a static option.
 
+Xattr_Support(bool, default true)
+    Currently only used by FSAL_GPFS. Xattr is enabled for the export only
+    if the FSAL level xattr_support is also true, setting this to false
+    disables xattr for this export. It is processed at create_export time
+    currently which makes it effectively a static option.
+
 Security_Label(bool, default false)
 
 Attr_Expiration_Time(int32, range -1 to INT32_MAX, default 60)
@@ -317,8 +366,8 @@ Server_Addrs(comma-separated IP list, no default)
     interface an incoming request must have arrived on in order to be granted
     access to this export.
 
-    When this parameter is set, Ganesha checks the destination address of each
-    incoming RPC request (i.e. the IP address on the server side of the
+    When this parameter is set, NFS-Ganesha checks the destination address of
+    each incoming RPC request (i.e. the IP address on the server side of the
     connection) against the list.  If the destination address does not match
     any entry in the list, the request is denied with no access.
     When this parameter is absent or empty, no server-address filtering is
@@ -572,10 +621,73 @@ permissions are workable.
 
 Note that in order for an EXPORT to be usable with NSFv4 it MUST either have
 Protocols = 4 specified in the EXPORT block, or the EXPORT block must not have
-the Protocols option at all such that it defaults to 3,4,9P. Note though that
+the Protocols option at all such that it defaults to 3,4. Note though that
 if it is not set and EXPORT_DEFAULTS just has Protocols = 3; then even though
 the export is mounted in the Pseudo Filesystem, it will not be accessible and
 the gotcha discussed above may be in play.
+
+Create masks and forced modes
+--------------------------------------------------------------------------------
+With default settings, new files and directories get the mode the client asks
+for, so their permissions depend on each client's umask and applications.
+Create_Mask, Force_Create_Mode, Directory_Mask and Force_Directory_Mode put
+the permissions under the control of the server's administrator instead.
+
+Create_Mask and Directory_Mask clear bits from the mode the client asks for,
+and Force_Create_Mode and Force_Directory_Mode add bits. Clients cannot choose
+other permissions, either when they create a file or by changing its mode
+later, except for execute bits the mask allows. This is useful to keep
+consistent permissions on an export shared across several users. It is also
+useful when the same directory is shared by Samba with the same settings
+applied, so that both Samba and NFS-Ganesha can behave alike.
+
+When a regular file or directory is created, its mode is::
+
+    file mode      = (requested & Create_Mask) | Force_Create_Mode
+    directory mode = (requested & Directory_Mask) | Force_Directory_Mode
+
+The FSAL's umask option, if set, is applied after the mask and forced bits.
+Symbolic links, devices, FIFOs and sockets are not affected.
+
+Where an export masks or forces the mode, a SETATTR by any user, including
+root, can change only the execute bits, and only where permitted by the mask.
+Without this, clients could undo the settings. macOS Finder, for example,
+sets a copied file's mode back to the source file's mode after copying it.
+The restriction also applies to files and directories that existed before the
+options were set.
+
+For example, suppose an export holds a directory tree shared by the members
+of a group. Every member must be able to read and write everything any of
+them creates, nobody outside the group may have access, and files are
+executable only if the client created them that way. The tree's top
+directory belongs to the group and has the setgid bit set, so new files and
+directories take its group. The following EXPORT block achieves this::
+
+    EXPORT
+    {
+        Export_Id = 1;
+        Path = /export/shared;
+        Pseudo = /export/shared;
+        Create_Mask = 0770;
+        Force_Create_Mode = 0660;
+        Directory_Mask = 0770;
+        Force_Directory_Mode = 02770;
+
+        FSAL
+        {
+            Name = VFS;
+        }
+    }
+
+Create_Mask = 0770 clears the bits for others and the setuid, setgid and
+sticky bits, and Force_Create_Mode = 0660 adds read and write for the owner
+and group. A chmod of a file can still add or remove execute for the owner
+and group. To prevent files from ever being executable, Create_Mask = 0660
+clears execute bits on file creation or chmod.
+
+Every new directory gets 02770, so the setgid bit carries the group down the
+tree. On Linux, a new directory inherits the setgid bit from its parent, so
+with FSAL_VFS Force_Directory_Mode = 0770 has the same effect.
 
 CONFIGURATION RELOAD
 ==============================
@@ -646,7 +758,6 @@ SEE ALSO
 :doc:`ganesha-lustre-config <ganesha-lustre-config>`\(8)
 :doc:`ganesha-xfs-config <ganesha-xfs-config>`\(8)
 :doc:`ganesha-gpfs-config <ganesha-gpfs-config>`\(8)
-:doc:`ganesha-9p-config <ganesha-9p-config>`\(8)
 :doc:`ganesha-proxy-config <ganesha-proxy-config>`\(8)
 :doc:`ganesha-ceph-config <ganesha-ceph-config>`\(8)
 :doc:`ganesha-qos-config <ganesha-qos-config>`\(8)

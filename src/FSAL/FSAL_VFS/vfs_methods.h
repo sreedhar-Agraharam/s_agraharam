@@ -66,6 +66,23 @@ struct vfs_fsal_export {
 
 void vfs_handle_ops_init(struct fsal_obj_ops *ops);
 
+/* Named attributes (namedattr.c) */
+fsal_status_t vfs_openattr(struct fsal_obj_handle *obj_hdl, bool createdir,
+			   struct fsal_obj_handle **attrdir,
+			   struct fsal_attrlist *attrs_out);
+fsal_status_t vfs_attr_create_handle(struct fsal_export *exp_hdl,
+				     struct fsal_filesystem *fs,
+				     vfs_file_handle_t *fh,
+				     struct fsal_obj_handle **handle,
+				     struct fsal_attrlist *attrs_out);
+void vfs_get_named_attr(int fd, const char *path, struct fsal_attrlist *attrs);
+bool vfs_is_attr_obj(const struct fsal_obj_handle *obj_hdl);
+
+/* Marking handles of named attribute objects (handle_syscalls.c) */
+bool vfs_is_attr_handle(const vfs_file_handle_t *fh);
+int vfs_set_attr_handle(vfs_file_handle_t *fh);
+void vfs_clear_attr_handle(vfs_file_handle_t *fh);
+
 static inline int root_fd(struct fsal_filesystem *fs)
 {
 	int fd = (long)fs->private_data;
@@ -198,6 +215,8 @@ int vfs_name_to_handle(int atfd, struct fsal_filesystem *fs, const char *name,
 int vfs_open_by_handle(struct fsal_filesystem *fs, vfs_file_handle_t *fh,
 		       int openflags, fsal_errors_t *fsal_error);
 
+bool vfs_supports_special_file_handles(void);
+
 int vfs_encode_dummy_handle(vfs_file_handle_t *fh, struct fsal_filesystem *fs);
 
 bool vfs_is_dummy_handle(vfs_file_handle_t *fh);
@@ -231,6 +250,8 @@ struct closefd {
 int vfs_fsal_open(struct vfs_fsal_obj_handle *hdl, int openflags,
 		  fsal_errors_t *fsal_error);
 
+int vfs_sync_dir(struct vfs_fsal_obj_handle *dir);
+
 fsal_status_t vfs_close_func(struct fsal_obj_handle *obj_hdl,
 			     struct fsal_fd *fd);
 #ifdef HAVE_COPY_FILE_RANGE
@@ -241,7 +262,6 @@ fsal_status_t vfs_copy_file_range(struct fsal_obj_handle *src_hdl,
 				  uint64_t dst_off, uint64_t len,
 				  uint64_t *copied);
 #endif /* HAVE_COPY_FILE_RANGE */
-
 
 fsal_status_t vfs_reopen_func(struct fsal_obj_handle *obj_hdl,
 			      fsal_openflags_t openflags,

@@ -66,6 +66,29 @@ int vfs_fsal_open(struct vfs_fsal_obj_handle *hdl, int openflags,
 }
 
 /**
+ * @brief Flush a directory change to disk before replying.
+ *
+ * NFS clients treat create, remove and rename as synchronous, so a server
+ * crash must not undo one that was acknowledged. knfsd commits the parent
+ * directory at the same points through commit_metadata().
+ *
+ * @return 0 or an errno value.
+ */
+int vfs_sync_dir(struct vfs_fsal_obj_handle *dir)
+{
+	fsal_errors_t fsal_error = ERR_FSAL_NO_ERROR;
+	int fd = vfs_fsal_open(dir, O_RDONLY | O_DIRECTORY, &fsal_error);
+	int retval = 0;
+
+	if (fd < 0)
+		return -fd;
+	if (fsync(fd) < 0)
+		retval = errno;
+	close(fd);
+	return retval;
+}
+
+/**
  * handle_to_key
  * return a handle descriptor into the handle in this object handle
  * @TODO reminder.  make sure things like hash keys don't point here
@@ -458,6 +481,9 @@ static fsal_status_t lookup_with_fd(struct vfs_fsal_obj_handle *parent_hdl,
 		 * the device major/minor from stat.
 		 */
 		attrs_out->fsid = hdl->obj_handle.fs->fsid;
+		fsal_fs_set_mounted_on_fileid(hdl->obj_handle.fs, attrs_out);
+
+		vfs_get_named_attr(dirfd, path, attrs_out);
 	}
 
 	hdl->obj_handle.fsid = hdl->obj_handle.fs->fsid;
@@ -642,6 +668,11 @@ static fsal_status_t makedir(struct fsal_obj_handle *dir_hdl, const char *name,
 		goto direrr;
 	}
 	vfs_restore_ganesha_credentials(dir_hdl->fsal);
+	retval = vfs_sync_dir(myself);
+	if (retval != 0) {
+		status = posix2fsal_status(retval);
+		goto fileerr;
+	}
 	retval = vfs_name_to_handle(dir_fd, dir_hdl->fs, name, fh);
 	if (retval < 0) {
 		retval = errno;
@@ -710,6 +741,10 @@ static fsal_status_t makedir(struct fsal_obj_handle *dir_hdl, const char *name,
 			 * not be the device major/minor from stat.
 			 */
 			attrs_out->fsid = hdl->obj_handle.fs->fsid;
+			fsal_fs_set_mounted_on_fileid(hdl->obj_handle.fs,
+						      attrs_out);
+
+			vfs_get_named_attr(dir_fd, name, attrs_out);
 		}
 	}
 
@@ -858,6 +893,12 @@ static fsal_status_t makenode(struct fsal_obj_handle *dir_hdl, const char *name,
 
 	vfs_restore_ganesha_credentials(dir_hdl->fsal);
 
+	retval = vfs_sync_dir(myself);
+	if (retval != 0) {
+		status = posix2fsal_status(retval);
+		goto fileerr;
+	}
+
 	vfs_alloc_handle(fh);
 
 	retval = vfs_name_to_handle(dir_fd, myself->obj_handle.fs, name, fh);
@@ -926,6 +967,10 @@ static fsal_status_t makenode(struct fsal_obj_handle *dir_hdl, const char *name,
 			 * not be the device major/minor from stat.
 			 */
 			attrs_out->fsid = hdl->obj_handle.fs->fsid;
+			fsal_fs_set_mounted_on_fileid(hdl->obj_handle.fs,
+						      attrs_out);
+
+			vfs_get_named_attr(dir_fd, name, attrs_out);
 		}
 	}
 
@@ -1055,6 +1100,12 @@ static fsal_status_t makesymlink(struct fsal_obj_handle *dir_hdl,
 
 	vfs_restore_ganesha_credentials(dir_hdl->fsal);
 
+	retval = vfs_sync_dir(myself);
+	if (retval != 0) {
+		status = posix2fsal_status(retval);
+		goto linkerr;
+	}
+
 	retval = vfs_name_to_handle(dir_fd, dir_hdl->fs, name, fh);
 
 	if (retval < 0) {
@@ -1123,6 +1174,10 @@ static fsal_status_t makesymlink(struct fsal_obj_handle *dir_hdl,
 			 * not be the device major/minor from stat.
 			 */
 			attrs_out->fsid = hdl->obj_handle.fs->fsid;
+			fsal_fs_set_mounted_on_fileid(hdl->obj_handle.fs,
+						      attrs_out);
+
+			vfs_get_named_attr(dir_fd, name, attrs_out);
 		}
 	}
 
@@ -1203,6 +1258,18 @@ static fsal_status_t linkfile(struct fsal_obj_handle *obj_hdl,
 	struct fsal_fd *out_fd;
 
 	LogFullDebug(COMPONENT_FSAL, "link to %s", name);
+
+	/* A hard link into a named attribute directory is not allowed: RFC
+	 * 8881 18.9.3 requires NFS4ERR_XDEV.
+	 *
+	 * This checks only the destination directory. The other direction, a
+	 * hard link whose source is a named attribute, is refused by
+	 * named_attr_link() in namedattr.c: LINK calls the obj_ops of the
+	 * source object, and a named attribute's obj_ops are named_attr_ops,
+	 * so this function is never called for it.
+	 */
+	if (vfs_is_attr_obj(destdir_hdl))
+		return fsalstat(ERR_FSAL_XDEV, 0);
 
 	if (!op_ctx->fsal_export->exp_ops.fs_supports(op_ctx->fsal_export,
 						      fso_link_support)) {
@@ -1310,6 +1377,10 @@ static fsal_status_t linkfile(struct fsal_obj_handle *obj_hdl,
 		LogFullDebug(COMPONENT_FSAL, "link returned %d", retval);
 
 		status = posix2fsal_status(retval);
+	} else {
+		retval = vfs_sync_dir(destdir);
+		if (retval != 0)
+			status = posix2fsal_status(retval);
 	}
 
 	close(destdirfd);
@@ -1490,6 +1561,16 @@ static fsal_status_t read_dirents(struct fsal_obj_handle *dir_hdl,
 				goto done;
 			}
 
+			/* This entry is a mount point: another file system is
+			 * mounted on it. readdir() gives the inode number of
+			 * the directory underneath, which is what
+			 * mounted_on_fileid must be (RFC 8881 5.8.2.23).
+			 */
+			if (FSAL_TEST_MASK(attrs.valid_mask,
+					   ATTR4_MOUNTED_ON_FILEID) &&
+			    hdl->fs != myself->obj_handle.fs)
+				attrs.mounted_on_fileid = dentryp->vd_ino;
+
 			/* callback to MDCACHE */
 			cb_rc = cb(dentryp->vd_name, hdl, &attrs, dir_state,
 				   (fsal_cookie_t)dentryp->vd_offset);
@@ -1527,6 +1608,18 @@ static fsal_status_t renamefile(struct fsal_obj_handle *obj_hdl,
 	int oldfd = -1, newfd = -1;
 	fsal_errors_t fsal_error = ERR_FSAL_NO_ERROR;
 	int retval = 0;
+
+	/* Renaming into a named attribute directory is not allowed (RFC 8881
+	 * 5.3), which is NFS4ERR_XDEV.
+	 *
+	 * This checks only the destination directory. The other direction,
+	 * renaming a named attribute out of its named attribute directory, is
+	 * refused by attr_dir_rename() in namedattr.c: RENAME calls the
+	 * obj_ops of the source directory, and a named attribute directory's
+	 * obj_ops are attr_dir_ops, so this function is never called for it.
+	 */
+	if (vfs_is_attr_obj(newdir_hdl))
+		return fsalstat(ERR_FSAL_XDEV, 0);
 
 	olddir = container_of(olddir_hdl, struct vfs_fsal_obj_handle,
 			      obj_handle);
@@ -1598,6 +1691,12 @@ static fsal_status_t renamefile(struct fsal_obj_handle *obj_hdl,
 		}
 
 		vfs_restore_ganesha_credentials(obj_hdl->fsal);
+
+		retval = vfs_sync_dir(newdir);
+		if (retval == 0 && olddir != newdir)
+			retval = vfs_sync_dir(olddir);
+		if (retval != 0)
+			fsal_error = posix2fsal_error(retval);
 	}
 
 out:
@@ -1668,6 +1767,12 @@ static fsal_status_t file_unlink(struct fsal_obj_handle *dir_hdl,
 			fsal_error = posix2fsal_error(retval);
 	}
 	vfs_restore_ganesha_credentials(dir_hdl->fsal);
+
+	if (retval == 0) {
+		retval = vfs_sync_dir(myself);
+		if (retval != 0)
+			fsal_error = posix2fsal_error(retval);
+	}
 
 errout:
 	close(fd);
@@ -1906,6 +2011,16 @@ static fsal_status_t vfs_listxattrs(struct fsal_obj_handle *obj_hdl,
 	int listsize = 0;
 	char names[MAXPATHLEN];
 
+#ifdef LINUX
+	/* Only regular files and directories can have user.* xattrs on Linux.
+	 * fsal_listxattr_helper exposes only that namespace, so avoid opening
+	 * sockets, devices, or FIFOs when there are no names to enumerate.
+	 */
+	if (obj_hdl->type != REGULAR_FILE && obj_hdl->type != DIRECTORY)
+		return fsal_listxattr_helper("", 0, la_maxcount, la_cookie,
+					     lr_eof, lr_names);
+#endif
+
 	myself = container_of(obj_hdl, struct vfs_fsal_obj_handle, obj_handle);
 	fd = (obj_hdl->type == DIRECTORY)
 		     ? vfs_fsal_open(myself, O_DIRECTORY, &fsal_error)
@@ -1976,6 +2091,7 @@ void vfs_handle_ops_init(struct fsal_obj_ops *ops)
 	ops->remove_extattr_by_name = vfs_remove_extattr_by_name;
 
 	ops->is_referral = fsal_common_is_referral;
+	ops->openattr = vfs_openattr;
 
 	ops->getxattrs = vfs_getxattrs;
 	ops->setxattrs = vfs_setxattrs;
@@ -2076,6 +2192,9 @@ fsal_status_t vfs_lookup_path(struct fsal_export *exp_hdl, const char *path,
 		* not be the device major/minor from stat.
 		*/
 		attrs_out->fsid = hdl->obj_handle.fs->fsid;
+		fsal_fs_set_mounted_on_fileid(hdl->obj_handle.fs, attrs_out);
+
+		vfs_get_named_attr(AT_FDCWD, path, attrs_out);
 	}
 
 	/* if it is a directory and the sticky bit is set
@@ -2244,6 +2363,10 @@ fsal_status_t vfs_create_handle(struct fsal_export *exp_hdl,
 	if (FSAL_IS_ERROR(status))
 		return status;
 
+	if (vfs_is_attr_handle(fh))
+		return vfs_attr_create_handle(exp_hdl, fs, fh, handle,
+					      attrs_out);
+
 	if (dummy) {
 		/* We don't need fd here, just stat the fs->path */
 		fd = -1;
@@ -2289,10 +2412,9 @@ fsal_status_t vfs_create_handle(struct fsal_export *exp_hdl,
 
 	hdl = alloc_handle(fd, fh, fs, &obj_stat, NULL, "", exp_hdl);
 
-	if (fd >= 0)
-		close(fd);
-
 	if (hdl == NULL) {
+		if (fd >= 0)
+			close(fd);
 		LogDebug(COMPONENT_FSAL, "Could not allocate handle");
 		fsal_error = ERR_FSAL_NOMEM;
 		goto errout;
@@ -2305,7 +2427,16 @@ fsal_status_t vfs_create_handle(struct fsal_export *exp_hdl,
 		* not be the device major/minor from stat.
 		*/
 		attrs_out->fsid = hdl->obj_handle.fs->fsid;
+		fsal_fs_set_mounted_on_fileid(hdl->obj_handle.fs, attrs_out);
+
+		if (fd >= 0)
+			vfs_get_named_attr(fd, NULL, attrs_out);
+		else
+			vfs_get_named_attr(AT_FDCWD, fs->path, attrs_out);
 	}
+
+	if (fd >= 0)
+		close(fd);
 
 	*handle = &hdl->obj_handle;
 

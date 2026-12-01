@@ -18,7 +18,6 @@ LOG { COMPONENTS {} }
 LOG { FACILITY {} }
 LOG { FORMAT {} }
 LOG { CONDITIONAL {} }
-_9P {}
 MDCACHE {}
 FSAL_LIST {}
 CEPH {}
@@ -316,6 +315,16 @@ NFSV4 {}
 
 	Only_Numeric_Owners(bool, default false)
 
+	macOS_quirks_only_for_macOS_clients(bool, default true)
+		* When true, the quirks apply only to macOS clients using
+		  NFSv4.1 or later. Set false if all clients are Macs and
+		  some use NFS versions prior to NFSv4.1.
+		* Only in builds with the CMake option USE_MACOS_QUIRKS,
+		  which is off by default; likewise the macOS quirks.
+
+	macOS_quirk_pad_handles(bool, default false)
+		* macOS client workaround; see ganesha-core-config(8).
+
 	Delegations(bool, default false)
 
 	Deleg_Recall_Retry_Delay(uint32_t, range 0 to 10, default 1)
@@ -425,7 +434,7 @@ EXPORT_DEFAULTS {}
 		    default None)
 
 	Protocols(enum list,
-		  values [3, 4, NFS3, NFS4, V3, V4, NFSv3, NFSv4, 9P],
+		  values [3, 4, NFS3, NFS4, V3, V4, NFSv3, NFSv4],
 		  default none)
 
 	Transports(enum list, values [UDP, TCP, RDMA], default [UDP, TCP])
@@ -486,6 +495,11 @@ EXPORT_DEFAULTS { CLIENT  {} }
 
 	HA_Proxy_Protocol(enum list, values [with_ha_proxy, without_ha_proxy,
 					     any], default [any])
+
+	macOS_quirk_named_attr_NVERIFY(bool, default false)
+	macOS_quirk_named_attr_truncate(bool, default false)
+	macOS_quirk_mounted_on_fileid(bool, default false)
+		* macOS client workarounds; see ganesha-export-config(8).
 
 	Clients(client list, empty)
 
@@ -551,6 +565,22 @@ EXPORT {}
 
 	MaxOffsetRead(uint64, range 512 to UINT64_MAX, default INT64_MAX)
 
+	Force_Create_Mode(mode, range 0 to 07777, default 0)
+		* Mode bits OR'd into every new regular file, as Samba's
+		  "force create mode". While not 0, SETATTR of a regular
+		  file's mode can change only its execute bits.
+
+	Force_Directory_Mode(mode, range 0 to 07777, default 0)
+		* The same, for directories.
+
+	Create_Mask(mode, range 0 to 07777, default 07777)
+		* Mode bits a new regular file can keep, as Samba's "create
+		  mask". Applied before Force_Create_Mode. While not 07777,
+		  SETATTR of the mode is limited as for Force_Create_Mode.
+
+	Directory_Mask(mode, range 0 to 07777, default 07777)
+		* The same, for directories.
+
 	DisableReaddirPlus(bool, default false)
 
 	DisableDirCaching(bool, default false)
@@ -574,6 +604,14 @@ EXPORT {}
 
 		* Disable_ACL is processed at create_export time currently
 		  which makes it effectively a static option.
+
+	Xattr_Support(bool, default true)
+
+		* Currently only used by FSAL_GPFS. Xattr is enabled for the
+		  export only if the FSAL level xattr_support is also true,
+		  setting this to false disables xattr for this export.
+		  It is processed at create_export time currently which
+		  makes it effectively a static option.
 
 	Security_Label(bool, default false)
 
@@ -918,8 +956,8 @@ LOG { COMPONENTS {} }
 			    MDCACHE_LRU, HASHTABLE, HASHTABLE_CACHE, DUPREQ,
 			    INIT, MAIN, IDMAPPER, NFS_READDIR, NFS_V4_LOCK,
 			    CONFIG, CLIENTID, SESSIONS, PNFS, RW_LOCK, NLM,
-			    TIRPC, NFS_CB, THREAD, NFS_V4_ACL, STATE, 9P,
-			    9P_DISPATCH, FSAL_UP, DBUS, NFS_MSK, XPRT
+			    TIRPC, NFS_CB, THREAD, NFS_V4_ACL, STATE,
+			    FSAL_UP, DBUS, NFS_MSK, XPRT
 
 	Some synonyms are:
 
@@ -937,7 +975,6 @@ LOG { COMPONENTS {} }
 	NFS_STARTUP = INIT
 	NFS4_LOCK = NFS_V4_LOCK
 	NFS4_ACL = NFS_V4_ACL
-	9P_DISP = 9P_DISPATCH
 
 	The log levels are: NULL, FATAL, MAJ, CRIT, WARN, EVENT,
 			    INFO, DEBUG, MID_DEBUG, M_DBG,
@@ -1065,8 +1102,8 @@ LOG { CONDITIONAL {} }
 			    MDCACHE_LRU, HASHTABLE, HASHTABLE_CACHE, DUPREQ,
 			    INIT, MAIN, IDMAPPER, NFS_READDIR, NFS_V4_LOCK,
 			    CONFIG, CLIENTID, SESSIONS, PNFS, RW_LOCK, NLM,
-			    TIRPC, NFS_CB, THREAD, NFS_V4_ACL, STATE, 9P,
-			    9P_DISPATCH, FSAL_UP, DBUS, NFS_MSK, XPRT
+			    TIRPC, NFS_CB, THREAD, NFS_V4_ACL, STATE,
+			    FSAL_UP, DBUS, NFS_MSK, XPRT
 
 	Some synonyms are:
 
@@ -1084,7 +1121,6 @@ LOG { CONDITIONAL {} }
 	NFS_STARTUP = INIT
 	NFS4_LOCK = NFS_V4_LOCK
 	NFS4_ACL = NFS_V4_ACL
-	9P_DISP = 9P_DISPATCH
 
 	The log levels are: NULL, FATAL, MAJ, CRIT, WARN, EVENT,
 			    INFO, DEBUG, MID_DEBUG, M_DBG,
@@ -1154,25 +1190,6 @@ MDCACHE {}
 
 	Use_Cached_Owner_On_Owner_Override(bool, true)
 
-_9P {}
-------
-
-	Nb_Worker(uint32, range 1 to 1024*128, default 256)
-
-	_9P_TCP_Port(uint16, range 1 to UINT16_MAX, default 564)
-
-	_9P_RDMA_Port(uint16, range 1 to UINT16_MAX, default 5640)
-
-	_9P_TCP_Msize(uint32, range 1024 to UINT32_MAX, default 65536)
-
-	_9P_RDMA_Msize(uint32, range 1024 to UINT32_MAX, default 1048576)
-
-	_9P_RDMA_Backlog(uint16, range 1 to UINT16_MAX, default 10)
-
-	_9P_RDMA_Inpool_size(uint16, range 1 to UINT16_MAX, default 64)
-
-	_9P_RDMA_Outpool_Size(uint16, range 1 to UINT16_MAX, default 32)
-
 FSAL_LIST {}
 ------------
 
@@ -1187,7 +1204,7 @@ CEPH {}
 
 	Ceph_Conf(path, default "")
 
-	umask(mode, range 0 to 0777, default 0)
+	umask(mode, range 0 to 07777, default 0)
 
 	client_oc(bool, default false)
 
@@ -1217,7 +1234,7 @@ GPFS {}
 
 	cansettime(bool, default true)
 
-	umask(mode, range 0 to 0777, default 0)
+	umask(mode, range 0 to 07777, default 0)
 
 	auth_xdev_export(bool, default false)
 
@@ -1286,11 +1303,15 @@ VFS {}
 
 	maxwrite(uint64, range 512 to 64*1024*1024, default 64*1024*1024)
 
-	umask(mode, range 0 to 0777, default 0)
+	umask(mode, range 0 to 07777, default 0)
 
 	auth_xdev_export(bool, default false)
 
 	only_one_user(bool, default false)
+
+	named_attr(bool, default false)
+		* NFSv4 named attributes, stored as "user." extended
+		  attributes. Linux only; see ganesha-vfs-config(8).
 
 XFS {}
 ------
@@ -1305,9 +1326,12 @@ XFS {}
 
 	maxwrite(uint64, range 512 to 64*1024*1024, default 64*1024*1024)
 
-	umask(mode, range 0 to 0777, default 0)
+	umask(mode, range 0 to 07777, default 0)
 
 	auth_xdev_export(bool, default false)
+
+	named_attr(bool, default false)
+		* As for VFS.
 
 PROXY_V3 {}
 --------
@@ -1341,7 +1365,7 @@ PROXY_V4 {}
 	maxwrite(uint64, range 512 to FSAL_MAXIOSIZE - SEND_RECV_HEADER_SPACE,
 		 default MAX_READ_WRITE_SIZE)
 
-	umask(mode, range 0 to 0777, default 0)
+	umask(mode, range 0 to 07777, default 0)
 
 	auth_xdev_export(bool, default false)
 

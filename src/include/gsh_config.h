@@ -108,10 +108,6 @@ typedef enum protos {
  * @brief Default Cluster QoS Port.
  */
 #define CQOS_PORT 18189
-/**
- * @brief Default value for _9p_param.nb_worker
- */
-#define NB_WORKER_THREAD_DEFAULT 256
 
 /**
  * @brief Default value for core_param.drc.recycle_hiwat
@@ -189,6 +185,16 @@ typedef enum protos {
 #define NFS_DEFAULT_RECV_BUFFER_SIZE 1048576
 
 /**
+ * Default TCP MSG_ZEROCOPY enabled state (Linux only)
+ */
+#define NFS_TCP_ZEROCOPY_ENABLED true
+
+/**
+ * Default send size for TCP MSG_ZEROCOPY in bytes (32 KiB)
+ */
+#define NFS_TCP_ZEROCOPY_MIN_BYTES 32768
+
+/**
  * @brief Default Monitoring Port.
  */
 #define MONITORING_PORT 9587
@@ -209,11 +215,6 @@ typedef enum protos {
  * @brief Support NFSv4
  */
 #define CORE_OPTION_NFSV4 0x00000002 /*< NFSv4 operations are supported */
-
-/**
- * @brief Support 9p
- */
-#define CORE_OPTION_9P 0x00000004 /*< 9P operations are supported */
 
 /**
  * @brief NFS AF_VSOCK
@@ -440,6 +441,11 @@ typedef struct nfs_core_param {
 			 */
 			uint32_t max_gc;
 		} gss;
+		/** TCP MSG_ZEROCOPY params (Linux). Defaults to enabled with
+		  min bytes of 32K. Settable by Tcp_Zerocopy_Enabled and
+		  Tcp_Zerocopy_Min_Bytes. */
+		bool tcp_zerocopy_enabled;
+		uint32_t tcp_zerocopy_min_bytes;
 	} rpc;
 	/** Polling interval for blocked lock polling thread. */
 	int64_t blocked_lock_poller_interval;
@@ -521,8 +527,7 @@ typedef struct nfs_core_param {
 	/** Delay (in mili-seconds) between stat calls when trying to resolve
 	 *  POSIX filesystems */
 	uint32_t resolve_fs_delay;
-	/** Whether to use Pseudo (true) or Path (false) for NFS v3 and 9P
-	    mounts. */
+	/** Whether to use Pseudo (true) or Path (false) for NFS v3 mounts. */
 	bool mount_path_pseudo;
 	/** Whether to disable UDP listeners */
 	uint32_t enable_UDP;
@@ -720,6 +725,17 @@ typedef struct nfs_version4_parameter {
 	    Only_Numeric_Owners. NB., this is permissible for a server
 	    implementation (RFC 5661). */
 	bool only_numeric_owners;
+#ifdef USE_MACOS_QUIRKS
+	/** Whether the macOS quirks set in CLIENT blocks apply only to
+	    clients that identify themselves as macOS. Defaults to true and
+	    is settable with macOS_quirks_only_for_macOS_clients.
+	    @todo Remove with the last macOS quirk. */
+	bool macos_quirks_only_for_macos_clients;
+	/** Pad NFSv4 handles for every client. Settable with
+	    macOS_quirk_pad_handles.
+	    @todo Remove once macOS is fixed. */
+	bool macos_quirk_pad_handles;
+#endif
 	/** Whether to allow delegations. Defaults to false and settable
 	    with Delegations */
 	bool allow_delegations;

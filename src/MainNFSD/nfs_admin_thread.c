@@ -728,7 +728,7 @@ static bool admin_dbus_trim_call(DBusMessageIter *args, DBusMessage *reply,
 
 	dbus_message_iter_init_append(reply, &iter);
 	LogEvent(COMPONENT_MEMLEAKS, "Calling malloc_trim");
-	malloc_trim(0);
+	gsh_malloc_trim();
 	gsh_dbus_status_reply(&iter, success, errormsg);
 
 	return success;
@@ -1132,20 +1132,6 @@ static void do_shutdown(void)
 	}
 
 	LogEvent(COMPONENT_MAIN, "Stopping worker threads");
-#ifdef _USE_9P
-	if (nfs_param.core_param.core_options & CORE_OPTION_9P) {
-		rc = _9p_worker_shutdown();
-
-		if (rc != 0) {
-			LogMajor(COMPONENT_THREAD,
-				 "Unable to shut down worker threads: %d", rc);
-			disorderly = true;
-		} else {
-			LogEvent(COMPONENT_THREAD,
-				 "Worker threads successfully shut down.");
-		}
-	}
-#endif
 
 	rc = general_fridge_shutdown();
 	if (rc != 0) {

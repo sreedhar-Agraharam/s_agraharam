@@ -470,7 +470,7 @@ static void get_delegation(compound_data_t *data, OPEN4args *args,
 		memcpy(refer.session, data->session->session_id,
 		       sizeof(sessionid4));
 		refer.sequence = data->sequence;
-		refer.slot = data->slotid;
+		refer.slotid = data->slotid;
 	}
 
 	if (args->share_access & OPEN4_SHARE_ACCESS_WRITE) {
@@ -1199,7 +1199,7 @@ retry_open_file:
 			memcpy(refer.session, data->session->session_id,
 			       sizeof(sessionid4));
 			refer.sequence = data->sequence;
-			refer.slot = data->slotid;
+			refer.slotid = data->slotid;
 			p_refer = &refer;
 		}
 
@@ -1231,6 +1231,9 @@ retry_open_file:
 			state_del_locked(*file_state);
 			*file_state = NULL;
 			*new_state = false;
+			STATELOCK_unlock(file_obj);
+			state_handle_lock_held = false;
+			goto out;
 		} else {
 			/*Do an open downgrade to the old open flags */
 			status = fsal_reopen2(file_obj, *file_state,
@@ -1393,8 +1396,13 @@ enum nfs_req_result nfs4_op_open(struct nfs_argop4 *op, compound_data_t *data,
 		arg_OPEN4->claim.claim, arg_OPEN4->openhow.opentype,
 		arg_OPEN4->share_deny, arg_OPEN4->share_access);
 
-	LogFullDebug(COMPONENT_STATE, "Delegate Type = %d",
-		     arg_OPEN4->claim.open_claim4_u.delegate_type);
+	/* open_claim4_u is a union; delegate_type is only valid for
+	 * CLAIM_PREVIOUS. For other claims it aliases another member
+	 * (e.g. the file name length for CLAIM_NULL).
+	 */
+	if (claim == CLAIM_PREVIOUS)
+		LogFullDebug(COMPONENT_STATE, "Delegate Type = %d",
+			     arg_OPEN4->claim.open_claim4_u.delegate_type);
 
 	GSH_AUTO_TRACEPOINT(
 		nfs4, op_open_start, TRACE_INFO,
@@ -1646,15 +1654,15 @@ out2:
 	if (data->minorversion == 0)
 		update_lease_simple(clientid);
 
-	if (file_state != NULL)
-		dec_state_t_ref(file_state);
-
 	/* Clean up if we have an error exit */
 	if ((file_state != NULL) && new_state &&
 	    (res_OPEN4->status != NFS4_OK)) {
 		/* Need to destroy open owner and state */
 		state_del(file_state);
 	}
+
+	if (file_state != NULL)
+		dec_state_t_ref(file_state);
 
 	if (obj_change)
 		obj_change->obj_ops->put_ref(obj_change);

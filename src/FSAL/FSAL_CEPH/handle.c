@@ -766,7 +766,7 @@ static fsal_status_t ceph_fsal_getattrs(struct fsal_obj_handle *handle_pub,
 #ifdef CEPHFS_POSIX_ACL
 	if (attrs->request_mask & ATTR_ACL) {
 		is_dir = (bool)(handle_pub->type == DIRECTORY);
-		rc = ceph_get_acl(export, handle, is_dir, attrs);
+		rc = ceph_get_acl(export, handle, is_dir, stx.stx_mode, attrs);
 		if (rc < 0) {
 			LogDebug(COMPONENT_FSAL, "failed to get acl: %d", rc);
 			goto out_err;
@@ -1297,11 +1297,8 @@ static fsal_status_t ceph_open2_by_handle(struct fsal_obj_handle *obj_hdl,
 			status = ceph2fsal_error(retval);
 		}
 
-		/* Now check verifier for exclusive, but not for
-		 * FSAL_EXCLUSIVE_9P.
-		 */
+		/* Now check verifier for exclusive */
 		if (!FSAL_IS_ERROR(status) && createmode >= FSAL_EXCLUSIVE &&
-		    createmode != FSAL_EXCLUSIVE_9P &&
 		    !ceph_check_verifier_stat(&stx, verifier)) {
 			/* Verifier didn't match, return EEXIST */
 			status = posix2fsal_status(EEXIST);
@@ -1517,6 +1514,27 @@ ceph_fsal_open2(struct fsal_obj_handle *obj_hdl, struct state_t *state,
 			    ~op_ctx->fsal_export->exp_ops.fs_umask(
 				    op_ctx->fsal_export);
 
+#ifdef CEPHFS_POSIX_ACL
+		/* If the parent directory has a default POSIX ACL, CephFS
+		 * intersects the inherited permissions (and mask) with the
+		 * group/other bits of the create mode.  A restrictive mode
+		 * (e.g. 0644 from umask 022) would therefore strip write
+		 * permission from the inherited ACL entries.  Use 0666 and
+		 * let the default ACL determine the final permissions.
+		 */
+		{
+			acl_t def_acl = NULL;
+			int acl_rc;
+
+			acl_rc = ceph_get_posix_acl(export, myself,
+						    ACL_EA_DEFAULT, &def_acl);
+			if (acl_rc >= 0 && def_acl != NULL) {
+				unix_mode = 0666;
+				acl_free((void *)def_acl);
+			}
+		}
+#endif /* CEPHFS_POSIX_ACL */
+
 		/* Don't set the mode if we later set the attributes */
 		FSAL_UNSET_MASK(attrib_set->valid_mask, ATTR_MODE);
 	}
@@ -1724,7 +1742,7 @@ static fsal_openflags_t ceph_fsal_status2(struct fsal_obj_handle *obj_hdl,
  * thus should only be called with a share state. The st_lock must be held.
  *
  * This MAY be used to open a file the first time if there is no need for
- * open by name or create semantics. One example would be 9P lopen.
+ * open by name or create semantics.
  *
  * @param[in] obj_hdl     File on which to operate
  * @param[in] state       state_t to use for this operation
@@ -3082,8 +3100,7 @@ static fsal_status_t ceph_fsal_close2(struct fsal_obj_handle *obj_hdl,
 		&container_of(state, struct ceph_state_fd, state)->ceph_fd;
 
 	if (state->state_type == STATE_TYPE_SHARE ||
-	    state->state_type == STATE_TYPE_NLM_SHARE ||
-	    state->state_type == STATE_TYPE_9P_FID) {
+	    state->state_type == STATE_TYPE_NLM_SHARE) {
 		/* This is a share state, we must update the share counters */
 		update_share_counters_locked(obj_hdl, &myself->share,
 					     my_fd->fsal_fd.openflags,

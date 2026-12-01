@@ -490,7 +490,7 @@ fsal_status_t mdcache_alloc_and_check_handle(
 
 fsal_status_t mdcache_refresh_attrs(mdcache_entry_t *entry, bool need_acl,
 				    bool need_fslocations, bool need_seclabel,
-				    bool *invalidate);
+				    bool force, bool *invalidate);
 
 /**
  * @brief Callback to check whether an LRU candidate should be skipped
@@ -575,6 +575,25 @@ mdc_export(struct fsal_export *fsal_export)
 static inline struct mdcache_fsal_export *mdc_cur_export(void)
 {
 	return mdc_export(op_ctx->fsal_export);
+}
+
+/**
+ * @brief Get the dirent caching mode for a directory
+ *
+ * The entries of named attribute directories are never cached: they are the
+ * object's extended attributes, which can change without anything mdcache
+ * watches changing.
+ *
+ * @param[in] dir  The directory
+ *
+ * @return The readdir mode.
+ */
+static inline enum fsal_readdir_mode mdc_readdir_mode(mdcache_entry_t *dir)
+{
+	if (dir->attrs.type == ATTR_DIRECTORY)
+		return FSAL_RDDIR_CHUNK_NEVER;
+
+	return get_readdir_mode();
 }
 
 void mdc_clean_entry(mdcache_entry_t *entry);
@@ -1170,7 +1189,8 @@ mdcache_refresh_attrs_no_invalidate(mdcache_entry_t *entry)
 
 	PTHREAD_RWLOCK_wrlock(&entry->attr_lock);
 
-	status = mdcache_refresh_attrs(entry, false, false, false, NULL);
+	status = mdcache_refresh_attrs(entry, false, false, false, false,
+				       NULL);
 
 	PTHREAD_RWLOCK_unlock(&entry->attr_lock);
 

@@ -179,11 +179,6 @@ int StrExportOptions(struct display_buffer *dspbuf,
 
 		if (b_left <= 0)
 			return b_left;
-
-		if ((p_perms->options & EXPORT_OPTION_9P) != 0)
-			b_left = display_cat(dspbuf, "9");
-		else
-			b_left = display_cat(dspbuf, "-");
 	} else
 		b_left = display_cat(dspbuf, ",    ");
 
@@ -1178,6 +1173,12 @@ static inline void update_atomic_fields(struct gsh_export *export,
 	atomic_store_uint32_t(&export->options_set, src->options_set);
 	atomic_store_uint32_t(&export->access_check_policies,
 			      src->access_check_policies);
+	atomic_store_uint32_t(&export->force_create_mode,
+			      src->force_create_mode);
+	atomic_store_uint32_t(&export->force_directory_mode,
+			      src->force_directory_mode);
+	atomic_store_uint32_t(&export->create_mask, src->create_mask);
+	atomic_store_uint32_t(&export->directory_mask, src->directory_mask);
 }
 
 static inline void copy_gsh_export(struct gsh_export *dest,
@@ -2229,7 +2230,6 @@ static struct config_item_list nfs_protocols[] = {
 	CONFIG_LIST_TOK("V4", EXPORT_OPTION_NFSV4),
 	CONFIG_LIST_TOK("NFSV3", EXPORT_OPTION_NFSV3),
 	CONFIG_LIST_TOK("NFSV4", EXPORT_OPTION_NFSV4),
-	CONFIG_LIST_TOK("9P", EXPORT_OPTION_9P),
 	CONFIG_LIST_EOL
 };
 
@@ -2511,6 +2511,20 @@ static struct config_item client_params[] = {
 	CONF_ITEM_TOKEN("HA_Proxy_Protocol", CLIENT_ENTRY_HA_PROXY_PROTOCOL_ANY,
 			export_client_ha_proxy_protocol,
 			exportlist_client_entry, ha_proxy_protocol_type),
+#ifdef USE_MACOS_QUIRKS
+	/* @todo Remove once macOS is fixed. */
+	CONF_ITEM_BOOL("macOS_quirk_named_attr_NVERIFY", false,
+		       exportlist_client_entry,
+		       client_perms.macos_quirks.named_attr_nverify),
+	/* @todo Remove once macOS is fixed. */
+	CONF_ITEM_BOOL("macOS_quirk_named_attr_truncate", false,
+		       exportlist_client_entry,
+		       client_perms.macos_quirks.named_attr_truncate),
+	/* @todo Remove once macOS is fixed. */
+	CONF_ITEM_BOOL("macOS_quirk_mounted_on_fileid", false,
+		       exportlist_client_entry,
+		       client_perms.macos_quirks.mounted_on_fileid),
+#endif
 	/* NOTE: it may look odd that this uses (base_client_entry, cle_list)
 	 *       where other uses of add_client use the gsh_list the clients
 	 *       are collected into. This is because the CLIENT blocks allocate
@@ -2639,6 +2653,13 @@ static struct config_item fsal_params[] = {
 			       _struct_, MaxOffsetWrite),                      \
 		CONF_ITEM_UI64("MaxOffsetRead", 512, UINT64_MAX, INT64_MAX,    \
 			       _struct_, MaxOffsetRead),                       \
+		CONF_ITEM_MODE("Force_Create_Mode", 0, _struct_,               \
+			       force_create_mode),                             \
+		CONF_ITEM_MODE("Force_Directory_Mode", 0, _struct_,            \
+			       force_directory_mode),                          \
+		CONF_ITEM_MODE("Create_Mask", 07777, _struct_, create_mask),   \
+		CONF_ITEM_MODE("Directory_Mask", 07777, _struct_,              \
+			       directory_mask),                                \
 		CONF_ITEM_BOOLBIT_SET("UseCookieVerifier", false,              \
 				      EXPORT_OPTION_USE_COOKIE_VERIFIER,       \
 				      _struct_, options, options_set),         \
@@ -2655,6 +2676,9 @@ static struct config_item fsal_params[] = {
 		CONF_ITEM_BOOLBIT_SET("Disable_ACL", false,                    \
 				      EXPORT_OPTION_DISABLE_ACL, _struct_,     \
 				      options, options_set),                   \
+		CONF_ITEM_BOOLBIT_SET("Xattr_Support", true,                   \
+				      EXPORT_OPTION_XATTR, _struct_, options,  \
+				      options_set),                            \
 		CONF_ITEM_BOOLBIT_SET("Security_Label", false,                 \
 				      EXPORT_OPTION_SECLABEL_SET, _struct_,    \
 				      options, options_set),                   \
@@ -3170,20 +3194,16 @@ int ReadExports(config_file_t in_config, struct config_error_type *err_type)
 {
 	int rc, num_exp;
 
-	LogMidDebug(
-		COMPONENT_EXPORT,
-		"CORE_OPTION_NFSV3 %d CORE_OPTION_NFSV4 %d CORE_OPTION_9P %d",
-		(NFS_options & CORE_OPTION_NFSV3) != 0,
-		(NFS_options & CORE_OPTION_NFSV4) != 0,
-		(NFS_options & CORE_OPTION_9P) != 0);
+	LogMidDebug(COMPONENT_EXPORT,
+		    "CORE_OPTION_NFSV3 %d CORE_OPTION_NFSV4 %d",
+		    (NFS_options & CORE_OPTION_NFSV3) != 0,
+		    (NFS_options & CORE_OPTION_NFSV4) != 0);
 
 	/* Set Protocols in export_opt.def.options from nfs_core_param. */
 	if (NFS_options & CORE_OPTION_NFSV3)
 		export_opt.def.options |= EXPORT_OPTION_NFSV3;
 	if (NFS_options & CORE_OPTION_NFSV4)
 		export_opt.def.options |= EXPORT_OPTION_NFSV4;
-	if (NFS_options & CORE_OPTION_9P)
-		export_opt.def.options |= EXPORT_OPTION_9P;
 
 	rc = load_config_from_parse(in_config, &export_defaults_param,
 				    &export_opt_cfg, false, err_type);
@@ -4005,11 +4025,11 @@ static bool export_check_server_addr(void)
  *
  * Permissions in the op context get updated based on export and client.
  *
- * Takes the export->exp_lock in read mode to protect the client list and
- * export permissions while performing this work.
+ * If op_ctx->export is not NULL, assumes export->exp_lock is held. It will
+ * protect the client list and export permissions while performing this work.
  */
 
-void export_check_access(void)
+void export_check_access_locked(void)
 {
 	struct base_client_entry *client = NULL;
 	struct exportlist_client_entry *expclient = NULL;
@@ -4021,15 +4041,10 @@ void export_check_access(void)
 	 */
 	memset(&op_ctx->export_perms, 0, sizeof(op_ctx->export_perms));
 
-	if (op_ctx->ctx_export != NULL) {
-		/* Take lock */
-		PTHREAD_RWLOCK_rdlock(&op_ctx->ctx_export->exp_lock);
+	PTHREAD_RWLOCK_rdlock(&export_opt_lock);
 
-		PTHREAD_RWLOCK_rdlock(&export_opt_lock);
-	} else {
+	if (op_ctx->ctx_export == NULL) {
 		/* Shortcut if no export */
-		PTHREAD_RWLOCK_rdlock(&export_opt_lock);
-
 		goto no_export;
 	}
 
@@ -4091,6 +4106,15 @@ void export_check_access(void)
 				expclient->client_perms.anonymous_gid;
 
 		op_ctx->export_perms.set = expclient->client_perms.set;
+
+#ifdef USE_MACOS_QUIRKS
+		/* The macOS quirks are only set in CLIENT blocks.
+		 *
+		 * @todo Remove with the last macOS quirk.
+		 */
+		op_ctx->export_perms.macos_quirks =
+			expclient->client_perms.macos_quirks;
+#endif
 	}
 
 	/* Any options not set by the client, take from the export */
@@ -4198,11 +4222,6 @@ no_export:
 check_done:
 
 	PTHREAD_RWLOCK_unlock(&export_opt_lock);
-
-	if (op_ctx->ctx_export != NULL) {
-		/* Release lock */
-		PTHREAD_RWLOCK_unlock(&op_ctx->ctx_export->exp_lock);
-	}
 }
 
 /**

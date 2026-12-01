@@ -45,6 +45,7 @@ struct flock {};
 #endif
 
 /* GANESHA common information */
+extern int gpfs_version;
 
 #define GPFS_DEVNAMEX "/dev/ss0" /* Must be the same as GPFS_DEVNAME */
 #define kGanesha 140 /* Must be the same as Ganesha in enum kxOps */
@@ -53,6 +54,7 @@ struct flock {};
 #define OPENHANDLE_GET_VERSION2 1002
 #define OPENHANDLE_GET_VERSION3 1003
 #define OPENHANDLE_GET_VERSION4 1004
+#define OPENHANDLE_GET_VERSION5 1005
 #define OPENHANDLE_NAME_TO_HANDLE 101
 #define OPENHANDLE_OPEN_BY_HANDLE 102
 #define OPENHANDLE_LAYOUT_TYPE 106
@@ -131,6 +133,7 @@ struct trace_arg {
 #define ganesha_v2 2
 #define ganesha_v3 3
 #define ganesha_v4 4
+#define ganesha_v5 5
 
 int gpfs_ganesha(int op, void *oarg);
 

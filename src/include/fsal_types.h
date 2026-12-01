@@ -59,7 +59,8 @@ typedef enum {
 	SOCKET_FILE = 5,
 	FIFO_FILE = 6,
 	DIRECTORY = 7,
-	EXTENDED_ATTR = 8
+	EXTENDED_ATTR = 8, /* An NFSv4 named attribute */
+	ATTR_DIRECTORY = 9 /* An NFSv4 named attribute directory */
 } object_file_type_t;
 
 /* ---------------
@@ -88,6 +89,23 @@ struct user_cred {
 	gid_t *caller_garray;
 };
 
+#ifdef USE_MACOS_QUIRKS
+/**
+ * @brief Workarounds for macOS client bugs, set in CLIENT blocks
+ *
+ * @todo Remove with the last macOS quirk.
+ */
+struct macos_quirks {
+	/* @todo Remove once macOS is fixed. */
+	bool named_attr_nverify; /*< Refuse NVERIFY of a named attribute */
+	/* @todo Remove once macOS is fixed. */
+	bool named_attr_truncate; /*< Truncate a named attribute on open */
+	/* @todo Remove once macOS is fixed. */
+	bool mounted_on_fileid; /*< GETATTR returns fileid as
+				    mounted_on_fileid */
+};
+#endif /* USE_MACOS_QUIRKS */
+
 struct export_perms {
 	/** root uid when no root access is available uid when access is
 	 *  available but all users are being squashed.
@@ -105,6 +123,13 @@ struct export_perms {
 	uint32_t options;
 	/** Permission Options that have been set */
 	uint32_t set;
+#ifdef USE_MACOS_QUIRKS
+	/** macOS quirks, only from a CLIENT block
+	 *
+	 * @todo Remove with the last macOS quirk.
+	 */
+	struct macos_quirks macos_quirks;
+#endif
 };
 
 /* Define bit values for cred_flags */
@@ -405,6 +430,10 @@ typedef uint64_t attrmask_t;
 #define ATTR4_XATTR 0x0000000001000000LL
 /* security labels supported */
 #define ATTR4_SEC_LABEL 0x0000000002000000LL
+/* object has named attributes */
+#define ATTR4_NAMED_ATTR 0x0000000004000000LL
+/* mounted_on_fileid: differs from fileid only for the root of a file system */
+#define ATTR4_MOUNTED_ON_FILEID 0x0000000008000000LL
 
 /* attributes that used for NFS v3 */
 
@@ -474,6 +503,10 @@ struct fsal_attrlist {
 	fsal_fs_locations_t *fs_locations; /*< fs locations for this
 						    object if any */
 	struct sec_label4 sec_label;
+	bool named_attr; /*< Object has named attributes */
+	uint64_t mounted_on_fileid; /*< Same as fileid, except for the root of
+					a file system: then the fileid of the
+					directory it is mounted on */
 };
 
 /******************************************************
@@ -620,7 +653,6 @@ enum fsal_create_mode {
 	FSAL_GUARDED = 2,
 	FSAL_EXCLUSIVE = 3,
 	FSAL_EXCLUSIVE_41 = 4,
-	FSAL_EXCLUSIVE_9P,
 };
 
 enum fsal_readdir_mode {
@@ -663,6 +695,7 @@ typedef enum enum_fsal_fsinfo_options {
 	fso_xattr_support,
 	fso_allocate_own_read_buffer,
 	fso_preserve_unlinked,
+	fso_recall_deleg_on_write,
 } fsal_fsinfo_options_t;
 
 /* The largest maxread and maxwrite value */
@@ -730,6 +763,9 @@ typedef struct fsal_staticfsinfo_t {
 				       set this to -1. Else set it to some
 				       positive value. Defaults to -1. */
 	bool preserve_unlinked; /*< FSAL preserves unlinked files */
+	bool recall_deleg_on_write; /*< FSAL requires recall of deleg on
+				     * same-client write. If true,
+				     * same-client write still recalls. */
 	enum fsal_readdir_mode readdir_mode; /*< Supported readdir modes */
 } fsal_staticfsinfo_t;
 

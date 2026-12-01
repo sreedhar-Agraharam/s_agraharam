@@ -118,7 +118,7 @@ fsal_status_t mdcache_alloc_and_check_handle(
 					   MDCACHE_TRUST_ATTRS);
 	}
 
-	if (get_readdir_mode() == FSAL_RDDIR_CHUNK_ALWAYS) {
+	if (mdc_readdir_mode(parent) == FSAL_RDDIR_CHUNK_ALWAYS) {
 		/* Add this entry to the directory (also takes an internal ref)
 		 */
 		if (!content_lock_held)
@@ -186,6 +186,66 @@ static fsal_status_t mdcache_lookup(struct fsal_obj_handle *parent,
 	status = mdc_lookup(mdc_parent, name, true, &entry, attrs_out);
 	if (entry)
 		*handle = &entry->obj_handle;
+
+	return status;
+}
+
+/**
+ * @brief Get the named attribute directory of an object
+ *
+ * The directory is not an entry of any cached directory: OPENATTR is the
+ * only way to reach it.
+ *
+ * @param[in]  obj_hdl    Object whose named attributes are wanted
+ * @param[in]  createdir  Create the directory if the object has none
+ * @param[out] attrdir    The named attribute directory
+ * @param[out] attrs_out  Optional attributes of the directory
+ *
+ * @note This returns an INITIAL ref'd entry on success
+ * @return FSAL status
+ */
+static fsal_status_t mdcache_openattr(struct fsal_obj_handle *obj_hdl,
+				      bool createdir,
+				      struct fsal_obj_handle **attrdir,
+				      struct fsal_attrlist *attrs_out)
+{
+	mdcache_entry_t *entry =
+		container_of(obj_hdl, mdcache_entry_t, obj_handle);
+	struct mdcache_fsal_export *export = mdc_cur_export();
+	struct fsal_obj_handle *sub_handle = NULL;
+	mdcache_entry_t *new_entry = NULL;
+	struct fsal_attrlist attrs;
+	fsal_status_t status;
+
+	*attrdir = NULL;
+
+	fsal_prepare_attrs(&attrs,
+			   op_ctx->fsal_export->exp_ops.fs_supported_attrs(
+				   op_ctx->fsal_export) &
+				   ~ATTR_ACL);
+
+	subcall(status = entry->sub_handle->obj_ops->openattr(
+			entry->sub_handle, createdir, &sub_handle, &attrs));
+
+	if (!FSAL_IS_ERROR(status)) {
+		status = mdcache_new_entry(export, sub_handle, &attrs, false,
+					   attrs_out, false, &new_entry, NULL,
+					   LRU_ACTIVE_REF | LRU_PROMOTE, NULL,
+					   NULL);
+	}
+
+	fsal_release_attrs(&attrs);
+
+	if (!FSAL_IS_ERROR(status) && createdir) {
+		/* Creating the directory can change the object's attributes
+		 * (named_attr, ctime), so refresh them.
+		 */
+		atomic_clear_uint32_t_bits(&entry->mde_flags,
+					   MDCACHE_TRUST_ATTRS);
+	}
+
+	if (!FSAL_IS_ERROR(status))
+		*attrdir = &new_entry->obj_handle;
 
 	return status;
 }
@@ -505,7 +565,7 @@ static fsal_status_t mdcache_link(struct fsal_obj_handle *obj_hdl,
 		return status;
 	}
 
-	if (get_readdir_mode() == FSAL_RDDIR_CHUNK_ALWAYS) {
+	if (mdc_readdir_mode(dest) == FSAL_RDDIR_CHUNK_ALWAYS) {
 		PTHREAD_RWLOCK_wrlock(&dest->content_lock);
 
 		/* Add this entry to the directory (also takes an internal ref)
@@ -551,6 +611,9 @@ static fsal_status_t mdcache_link(struct fsal_obj_handle *obj_hdl,
  *
  * @return FSAL status
  */
+static fsal_status_t mdcache_getattrs(struct fsal_obj_handle *obj_hdl,
+				      struct fsal_attrlist *attrs_out);
+
 static fsal_status_t mdcache_readdir(struct fsal_obj_handle *dir_hdl,
 				     fsal_cookie_t *whence, void *dir_state,
 				     fsal_readdir_cb cb, attrmask_t attrmask,
@@ -558,10 +621,25 @@ static fsal_status_t mdcache_readdir(struct fsal_obj_handle *dir_hdl,
 {
 	mdcache_entry_t *directory =
 		container_of(dir_hdl, mdcache_entry_t, obj_handle);
-	enum fsal_readdir_mode dirmode = get_readdir_mode();
+	enum fsal_readdir_mode dirmode = mdc_readdir_mode(directory);
 
 	if (!(directory->obj_handle.type == DIRECTORY))
 		return fsalstat(ERR_FSAL_NOTDIR, 0);
+
+	if (dirmode != FSAL_RDDIR_CHUNK_NEVER) {
+		struct fsal_attrlist attrs;
+
+		/* Revalidate the directory before serving cached dirents, as
+		 * GETATTR does. Otherwise, unless a GETATTR of the directory
+		 * came first, READDIR lists entries removed outside Ganesha.
+		 * This refreshes only if the attributes have expired, and
+		 * flushes the dirents if the directory changed.
+		 */
+		fsal_prepare_attrs(&attrs,
+				   ATTR_MTIME | ATTR_CHANGE | ATTR_RDATTR_ERR);
+		(void)mdcache_getattrs(dir_hdl, &attrs);
+		fsal_release_attrs(&attrs);
+	}
 
 	if (dirmode == FSAL_RDDIR_CHUNK_NEVER) {
 		/* Not caching dirents; pass through directly to FSAL */
@@ -759,7 +837,7 @@ static fsal_status_t mdcache_rename(struct fsal_obj_handle *obj_hdl,
 		/* Handle key is changing.  This means the old handle is
 		 * useless.  Mark it unreachable, forcing a lookup next time */
 		mdc_unreachable(mdc_obj);
-	} else if (get_readdir_mode() == FSAL_RDDIR_CHUNK_ALWAYS) {
+	} else if (mdc_readdir_mode(mdc_newdir) == FSAL_RDDIR_CHUNK_ALWAYS) {
 		bool invalidate = true;
 
 		LogDebug(COMPONENT_MDCACHE,
@@ -832,13 +910,14 @@ out:
  * @param[in] need_acl		Indicates if the ACL needs updating.
  * @param[in] need_fslocations	Indicates if the fslocations are needed.
  * @param[in] need_seclabel	Indicates if security label is needed.
+ * @param[in] force		Force refresh even if the file is delegated.
  * @param[in/out] invalidate	Caller wants to know if it should Invalidate the
  *				dirent cache.
  */
 
 fsal_status_t mdcache_refresh_attrs(mdcache_entry_t *entry, bool need_acl,
 				    bool need_fslocations, bool need_seclabel,
-				    bool *invalidate)
+				    bool force, bool *invalidate)
 {
 	struct fsal_attrlist attrs;
 	fsal_status_t status = { 0, 0 };
@@ -882,7 +961,7 @@ fsal_status_t mdcache_refresh_attrs(mdcache_entry_t *entry, bool need_acl,
 		attrs.request_mask &= ~ATTR4_SEC_LABEL;
 	}
 
-	if (file_deleg && entry->attrs.expire_time_attr) {
+	if (!force && file_deleg && entry->attrs.expire_time_attr) {
 		/* If the file is delegated, then we can trust
 		 * the attributes already fetched (i.e, which
 		 * are in entry->attrs.valid_mask). Hence mask
@@ -1032,7 +1111,8 @@ static fsal_status_t mdcache_getattrs(struct fsal_obj_handle *obj_hdl,
 	status = mdcache_refresh_attrs(
 		entry, (attrs_out->request_mask & ATTR_ACL) != 0,
 		(attrs_out->request_mask & ATTR4_FS_LOCATIONS) != 0,
-		(attrs_out->request_mask & ATTR4_SEC_LABEL) != 0, &invalidate);
+		(attrs_out->request_mask & ATTR4_SEC_LABEL) != 0, false,
+		&invalidate);
 
 	if (FSAL_IS_ERROR(status)) {
 		/* We failed to fetch any attributes. Pass that fact back to
@@ -1113,7 +1193,8 @@ static fsal_status_t mdcache_setattr2(struct fsal_obj_handle *obj_hdl,
 	}
 
 	PTHREAD_RWLOCK_wrlock(&entry->attr_lock);
-	status2 = mdcache_refresh_attrs(entry, need_acl, false, false, NULL);
+	status2 = mdcache_refresh_attrs(entry, need_acl, false, false, true,
+					NULL);
 	if (FSAL_IS_ERROR(status2)) {
 		/* Assume that the cache is bogus now */
 		atomic_clear_uint32_t_bits(&entry->mde_flags,
@@ -1501,13 +1582,33 @@ invoke_subfsal:
 	/* Check if is_referral added any new attrs and update them in the
 	 * cache */
 	if (!mdcache_is_attrs_valid(entry, attrs->request_mask)) {
+		struct timespec oldmtime;
+
 		if (!write_locked) {
 			/* Promote to write lock to update the cached attrs */
 			PTHREAD_RWLOCK_unlock(&entry->attr_lock);
 			PTHREAD_RWLOCK_wrlock(&entry->attr_lock);
 		}
 
+		oldmtime = entry->attrs.mtime;
+
 		mdc_update_attr_cache(entry, attrs);
+
+		/* This refresh bypasses mdcache_refresh_attrs(), so do its
+		 * check for a directory changed outside of Ganesha here: else
+		 * the new mtime is taken and the dirents are never flushed.
+		 */
+		if (entry->obj_handle.type == DIRECTORY &&
+		    FSAL_TEST_MASK(entry->attrs.valid_mask, ATTR_MTIME) &&
+		    gsh_time_cmp(&oldmtime, &entry->attrs.mtime) != 0) {
+			LogFullDebug(
+				COMPONENT_MDCACHE,
+				"Entry %p changed, clearing MDCACHE_TRUST_CONTENT, MDCACHE_DIR_POPULATED",
+				entry);
+			atomic_clear_uint32_t_bits(
+				&entry->mde_flags,
+				MDCACHE_TRUST_CONTENT | MDCACHE_DIR_POPULATED);
+		}
 	}
 
 	assert(locked);
@@ -1584,6 +1685,7 @@ void mdcache_handle_ops_init(struct fsal_obj_ops *ops)
 	ops->listxattrs = mdcache_listxattrs;
 
 	ops->is_referral = mdcache_is_referral;
+	ops->openattr = mdcache_openattr;
 }
 
 /*

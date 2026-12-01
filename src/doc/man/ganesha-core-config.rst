@@ -189,9 +189,9 @@ Disable_NLM_SHARE(bool, default false)
 Blocked_Lock_Poller_Interval(int64, range 0 to 180, default 10)
     Polling interval for blocked lock polling thread
 
-Protocols(enum list, default [3,4,9P])
+Protocols(enum list, default [3,4])
     Possible values:
-        3, 4, NFS3, NFS4, V3, V4, NFSv3, NFSv4, 9P
+        3, 4, NFS3, NFS4, V3, V4, NFSv3, NFSv4
     Support for NFS Over RDMA: [3 or 4 or 3,4], nfsrdma, rpcrdma
 
     The protocols that Ganesha will listen for.  This is a hard limit, as this
@@ -224,7 +224,7 @@ resolve_fs_delay(uint32_t, range 1 to 1000, default 100)
     for exports.
 
 mount_path_pseudo(bool, default false)
-    Whether to use Pseudo (true) or Path (false) for NFS v3 and 9P mounts.
+    Whether to use Pseudo (true) or Path (false) for NFS v3 mounts.
 
     This option defaults to false for backward compatibility, however, for
     new setups, it's strongly recommended to be set true since it then means
@@ -426,6 +426,20 @@ RPC_GSS_Max_Gc(uint32, range 1 to 1048576, default 200)
     Max entries to expire in one idle check
     This parameter may be updated dynamically with a SIGHUP.
 
+Tcp_Zerocopy_Enabled(bool, default true)
+    Enable or disable TCP MSG_ZEROCOPY support for Tx only (Linux only).
+    When enabled, zero-copy send is used for large buffers to avoid
+    user-to-kernel data copies. Requires Linux kernel with MSG_ZEROCOPY support.
+
+Tcp_Zerocopy_Min_Bytes(uint32, range 4096 to 1048576*9, default 32768)
+    Minimum send size threshold for TCP MSG_ZEROCOPY usage (Linux only).
+    Zero-copy is only used when the send size meets or exceeds this value.
+    Below this threshold, normal copy-based sending is used to avoid the
+    overhead of page-pinning and errqueue notification which costs more than
+    the avoided memcpy. The value is rounded up to the next page-aligned size
+    at startup if it is not already page-aligned.
+    This parameter may be updated dynamically with a SIGHUP.
+
 
 Parameters for TCP:
 --------------------------------------------------------------------------------
@@ -571,6 +585,20 @@ Allow_Numeric_Owners(bool, default true)
 
 Only_Numeric_Owners(bool, default false)
     Whether to ONLY use bare numeric IDs in NFSv4 owner and group identifiers.
+
+macOS_quirks_only_for_macOS_clients(bool, default true)
+    When true, the macOS quirks in CLIENT blocks apply only to clients that
+    send apple.com in EXCHANGE_ID. Set it to false if all clients are Macs
+    and some use NFS versions prior to NFSv4.1. This option and the macOS
+    quirks exist only if Ganesha is built with the CMake option
+    USE_MACOS_QUIRKS, which is off by default.
+
+macOS_quirk_pad_handles(bool, default false)
+    Works around a macOS bug: macOS cannot mount a file system nested inside
+    a mirror mount unless the parent's file handle length is a multiple of
+    4. When set, NFSv4 file handles are padded to a multiple of 4 bytes.
+    This ignores macOS_quirks_only_for_macOS_clients and applies to every
+    client, because callbacks send handles without knowing the client.
 
 Delegations(bool, default false)
     Whether to allow delegations.

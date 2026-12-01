@@ -1141,6 +1141,18 @@ static int crash_handler_monitor_init(void)
 #endif
 
 /**
+ * @brief Start the crash handler monitor thread
+ *
+ * This creates a thread. Do not call it before the process forks.
+ */
+void start_crash_handler_monitor(void)
+{
+#ifdef USE_UNWIND_ENRICHED_BT
+	crash_handler_monitor_init();
+#endif
+}
+
+/**
  * @brief Initialize Logging
  *
  * Called very early in server init to make logging available as
@@ -1243,10 +1255,6 @@ void init_logging(const char *log_path, const int debug_level)
 		SetLevelDebug(debug_level);
 		original_log_level = debug_level;
 	}
-
-#ifdef USE_UNWIND_ENRICHED_BT
-	crash_handler_monitor_init();
-#endif
 }
 
 /*
@@ -1692,8 +1700,6 @@ static log_levels_t default_log_levels[] = {
 	[COMPONENT_THREAD] = NIV_EVENT,
 	[COMPONENT_NFS_V4_ACL] = NIV_EVENT,
 	[COMPONENT_STATE] = NIV_EVENT,
-	[COMPONENT_9P] = NIV_EVENT,
-	[COMPONENT_9P_DISPATCH] = NIV_EVENT,
 	[COMPONENT_FSAL_UP] = NIV_EVENT,
 	[COMPONENT_DBUS] = NIV_EVENT,
 	[COMPONENT_NFS_MSK] = NIV_EVENT,
@@ -1753,8 +1759,6 @@ static log_levels_t default_conditional_log_levels[] = {
 	[COMPONENT_THREAD] = NIV_FULL_DEBUG,
 	[COMPONENT_NFS_V4_ACL] = NIV_FULL_DEBUG,
 	[COMPONENT_STATE] = NIV_FULL_DEBUG,
-	[COMPONENT_9P] = NIV_FULL_DEBUG,
-	[COMPONENT_9P_DISPATCH] = NIV_FULL_DEBUG,
 	[COMPONENT_FSAL_UP] = NIV_FULL_DEBUG,
 	[COMPONENT_DBUS] = NIV_FULL_DEBUG,
 	[COMPONENT_NFS_MSK] = NIV_FULL_DEBUG,
@@ -1876,12 +1880,6 @@ struct log_component_info LogComponents[] = {
 	[COMPONENT_STATE] = {
 		.comp_name = "COMPONENT_STATE",
 		.comp_str = "STATE",},
-	[COMPONENT_9P] = {
-		.comp_name = "COMPONENT_9P",
-		.comp_str = "9P",},
-	[COMPONENT_9P_DISPATCH] = {
-		.comp_name = "COMPONENT_9P_DISPATCH",
-		.comp_str = "9P DISP",},
 	[COMPONENT_FSAL_UP] = {
 		.comp_name = "COMPONENT_FSAL_UP",
 		.comp_str = "FSAL_UP",},
@@ -2067,8 +2065,6 @@ HANDLE_PROP(NFS_CB);
 HANDLE_PROP(THREAD);
 HANDLE_PROP(NFS_V4_ACL);
 HANDLE_PROP(STATE);
-HANDLE_PROP(9P);
-HANDLE_PROP(9P_DISPATCH);
 HANDLE_PROP(FSAL_UP);
 HANDLE_PROP(DBUS);
 HANDLE_PROP(NFS_MSK);
@@ -2110,8 +2106,6 @@ static struct gsh_dbus_prop *log_props[] = { LOG_PROPERTY_ITEM(ALL),
 					     LOG_PROPERTY_ITEM(THREAD),
 					     LOG_PROPERTY_ITEM(NFS_V4_ACL),
 					     LOG_PROPERTY_ITEM(STATE),
-					     LOG_PROPERTY_ITEM(9P),
-					     LOG_PROPERTY_ITEM(9P_DISPATCH),
 					     LOG_PROPERTY_ITEM(FSAL_UP),
 					     LOG_PROPERTY_ITEM(DBUS),
 					     LOG_PROPERTY_ITEM(NFS_MSK),
@@ -2401,11 +2395,6 @@ static struct config_item component_levels[] = {
 			 COMPONENT_NFS_V4_ACL, int),
 	CONF_INDEX_TOKEN("STATE", NB_LOG_LEVEL, log_levels, COMPONENT_STATE,
 			 int),
-	CONF_INDEX_TOKEN("_9P", NB_LOG_LEVEL, log_levels, COMPONENT_9P, int),
-	CONF_INDEX_TOKEN("_9P_DISPATCH", NB_LOG_LEVEL, log_levels,
-			 COMPONENT_9P_DISPATCH, int),
-	CONF_INDEX_TOKEN("_9P_DISP", NB_LOG_LEVEL, log_levels,
-			 COMPONENT_9P_DISPATCH, int),
 	CONF_INDEX_TOKEN("FSAL_UP", NB_LOG_LEVEL, log_levels, COMPONENT_FSAL_UP,
 			 int),
 	CONF_INDEX_TOKEN("DBUS", NB_LOG_LEVEL, log_levels, COMPONENT_DBUS, int),
@@ -2750,11 +2739,6 @@ static struct config_item conditional_params[] = {
 			 COMPONENT_NFS_V4_ACL, int),
 	CONF_INDEX_TOKEN("STATE", NB_LOG_LEVEL, log_levels, COMPONENT_STATE,
 			 int),
-	CONF_INDEX_TOKEN("_9P", NB_LOG_LEVEL, log_levels, COMPONENT_9P, int),
-	CONF_INDEX_TOKEN("_9P_DISPATCH", NB_LOG_LEVEL, log_levels,
-			 COMPONENT_9P_DISPATCH, int),
-	CONF_INDEX_TOKEN("_9P_DISP", NB_LOG_LEVEL, log_levels,
-			 COMPONENT_9P_DISPATCH, int),
 	CONF_INDEX_TOKEN("FSAL_UP", NB_LOG_LEVEL, log_levels, COMPONENT_FSAL_UP,
 			 int),
 	CONF_INDEX_TOKEN("DBUS", NB_LOG_LEVEL, log_levels, COMPONENT_DBUS, int),
@@ -3798,8 +3782,6 @@ HANDLE_COND_LOG_PROP(NFS_CB);
 HANDLE_COND_LOG_PROP(THREAD);
 HANDLE_COND_LOG_PROP(NFS_V4_ACL);
 HANDLE_COND_LOG_PROP(STATE);
-HANDLE_COND_LOG_PROP(9P);
-HANDLE_COND_LOG_PROP(9P_DISPATCH);
 HANDLE_COND_LOG_PROP(FSAL_UP);
 HANDLE_COND_LOG_PROP(DBUS);
 HANDLE_COND_LOG_PROP(NFS_MSK);
@@ -3841,8 +3823,6 @@ static struct gsh_dbus_prop *cond_log_props[] = {
 	COND_LOG_PROPERTY_ITEM(THREAD),
 	COND_LOG_PROPERTY_ITEM(NFS_V4_ACL),
 	COND_LOG_PROPERTY_ITEM(STATE),
-	COND_LOG_PROPERTY_ITEM(9P),
-	COND_LOG_PROPERTY_ITEM(9P_DISPATCH),
 	COND_LOG_PROPERTY_ITEM(FSAL_UP),
 	COND_LOG_PROPERTY_ITEM(DBUS),
 	COND_LOG_PROPERTY_ITEM(NFS_MSK),

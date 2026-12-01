@@ -699,6 +699,17 @@ void Create_RDMA(protos prot)
 {
 	/* Override the RDMA service port as per the port configured */
 	char str[20];
+	static char node[SOCK_NAME_MAX];
+	sockaddr_t ipv4;
+	sockaddr_t *bind_addr =
+		convert_ipv6_to_ipv4(COMPONENT_DISPATCH,
+				     &nfs_param.core_param.bind_addr, &ipv4);
+
+	/* Use Bind_Addr for RDMA as well as the TCP/UDP listeners. */
+	if (!sprint_sockip(bind_addr, node, sizeof(node)))
+		LogFatal(COMPONENT_DISPATCH,
+			 "Cannot format NFS/RDMA Bind_Addr");
+	rpc_rdma_xa.node = node;
 
 	snprintf(str, 20, "%d", nfs_param.core_param.port[P_NFS_RDMA]);
 	rpc_rdma_xa.port = strdup(str);
@@ -1128,6 +1139,31 @@ static int alloc_socket_setopts(int p)
 	int one = 1;
 	const struct nfs_core_param *nfs_cp = &nfs_param.core_param;
 
+	/* Ensure dual-stack: accept IPv4 clients on our AF_INET6 listener
+	 * regardless of the kernel's net.ipv6.bindv6only default. Without
+	 * this, environments where bindv6only=1 (some container runtimes)
+	 * leave NFS reachable over IPv6 only. */
+	if (!v6disabled) {
+		int zero = 0;
+
+		if (udp_socket[p] != -1 &&
+		    setsockopt(udp_socket[p], IPPROTO_IPV6, IPV6_V6ONLY, &zero,
+			       sizeof(zero))) {
+			LogWarn(COMPONENT_DISPATCH,
+				"Cannot clear IPV6_V6ONLY on udp socket for %s, error %d(%s)",
+				tags[p], errno, strerror(errno));
+			return -1;
+		}
+
+		if (setsockopt(tcp_socket[p], IPPROTO_IPV6, IPV6_V6ONLY, &zero,
+			       sizeof(zero))) {
+			LogWarn(COMPONENT_DISPATCH,
+				"Cannot clear IPV6_V6ONLY on tcp socket for %s, error %d(%s)",
+				tags[p], errno, strerror(errno));
+			return -1;
+		}
+	}
+
 	/* Use SO_REUSEADDR in order to avoid wait
 	 * the 2MSL timeout */
 	if (udp_socket[p] != -1) {
@@ -1243,6 +1279,10 @@ static bool enable_udp_listener(protos prot)
 	if (prot == P_NLM &&
 	    (nfs_param.core_param.enable_UDP & UDP_LISTENER_NLM))
 		return true;
+#ifdef _INTERNAL_STATD
+	if (prot == P_STATD)
+		return true;
+#endif
 #endif
 #ifdef _USE_RQUOTA
 	if (prot == P_RQUOTA &&
@@ -1716,6 +1756,14 @@ bool rpc_init_or_update(void)
 		"RDMA: svc_params configured: max_rdma_connections=%d rdma_credits=%d",
 		svc_params.max_rdma_connections,
 		nfs_param.core_param.rpc.rdma_credits);
+#endif
+
+#ifdef SVC_PARAM_HAS_TCP_ZEROCOPY
+	/* TCP MSG_ZEROCOPY parameters (Linux only) */
+	svc_params.tcp_zerocopy_enabled =
+		nfs_param.core_param.rpc.tcp_zerocopy_enabled;
+	svc_params.tcp_zerocopy_min_bytes =
+		nfs_param.core_param.rpc.tcp_zerocopy_min_bytes;
 #endif
 
 	/* Only after TI-RPC allocators, log channel are setup */

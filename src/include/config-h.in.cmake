@@ -60,8 +60,6 @@
 #cmakedefine USE_CAPS 1
 #cmakedefine USE_BLKID 1
 #cmakedefine PROXYV4_HANDLE_MAPPING 1
-#cmakedefine _USE_9P 1
-#cmakedefine _USE_9P_RDMA 1
 #cmakedefine _USE_NFS_RDMA 1
 #cmakedefine _USE_NFS3 1
 #cmakedefine _USE_NLM 1
@@ -131,6 +129,7 @@
 #cmakedefine USE_BTRFSUTIL 1
 #cmakedefine USE_MONITORING 1
 #cmakedefine USE_GRPC 1
+#cmakedefine USE_MACOS_QUIRKS 1
 #cmakedefine USE_PRIO_INHERIT 1
 #cmakedefine LEGACY_METRICS 1
 #define NFS_GANESHA 1

@@ -334,7 +334,7 @@ void update_export_metadata_metric(struct gsh_export *export)
 		METRIC_LABEL("sectype", labels_info.sectype),
 		METRIC_LABEL("transport", labels_info.transport),
 		METRIC_LABEL("access", labels_info.access),
-		METRIC_LABEL("export_path", gsh_refstr_get(path_label)->gr_val)
+		METRIC_LABEL("export_path", path_label->gr_val)
 	};
 
 	export->metadata_metric = monitoring__register_gauge(
@@ -344,7 +344,8 @@ void update_export_metadata_metric(struct gsh_export *export)
 
 	monitoring__gauge_set(export->metadata_metric, 1);
 
-	/* Release the reference after registering the metric */
+	/* Release the reference since a copy of path_label was made when
+	 * registering the metric */
 	gsh_refstr_put(path_label);
 }
 
@@ -545,6 +546,12 @@ struct gsh_export *get_gsh_export_by_path_locked(char *path, bool exact_match)
 				break;
 			}
 		}
+
+		/* Prefix match and non-match both continue the scan.
+		 * Drop the ref first. The exact-match break above already
+		 * dropped it.
+		 */
+		gsh_refstr_put(ref_fullpath);
 	}
 
 	if (ret_exp != NULL)
@@ -2840,92 +2847,6 @@ static struct gsh_dbus_method fsal_statistics = {
 		  MESSAGE_REPLY, END_ARG_LIST }
 };
 
-#ifdef _USE_9P
-/**
- * DBUS method to report 9p I/O statistics
- *
- */
-static bool get_9p_export_io(DBusMessageIter *args, DBusMessage *reply,
-			     DBusError *error)
-{
-	struct gsh_export *export = NULL;
-	struct export_stats *export_st = NULL;
-	bool success = true;
-	char *errormsg = "OK";
-	DBusMessageIter iter;
-
-	dbus_message_iter_init_append(reply, &iter);
-	export = lookup_export(args, &errormsg);
-	if (export == NULL) {
-		success = false;
-	} else {
-		export_st = container_of(export, struct export_stats, export);
-		if (export_st->st._9p == NULL) {
-			success = false;
-			errormsg = "Export does not have any 9p activity";
-		}
-	}
-	gsh_dbus_status_reply(&iter, success, errormsg);
-	if (success)
-		server_dbus_9p_iostats(export_st->st._9p, &iter);
-
-	if (export != NULL)
-		put_gsh_export(export);
-	return true;
-}
-
-static struct gsh_dbus_method export_show_9p_io = {
-	.name = "Get9pIO",
-	.method = get_9p_export_io,
-	.args = { EXPORT_ID_ARG, STATUS_REPLY, TIMESTAMP_REPLY, IOSTATS_REPLY,
-		  END_ARG_LIST }
-};
-
-/**
- * DBUS method to report 9p protocol operation statistics
- *
- */
-static bool get_9p_export_op_stats(DBusMessageIter *args, DBusMessage *reply,
-				   DBusError *error)
-{
-	struct gsh_export *export = NULL;
-	struct export_stats *export_st = NULL;
-	u8 opcode;
-	bool success = true;
-	char *errormsg = "OK";
-	DBusMessageIter iter;
-
-	dbus_message_iter_init_append(reply, &iter);
-	export = lookup_export(args, &errormsg);
-	if (export == NULL) {
-		success = false;
-	} else {
-		export_st = container_of(export, struct export_stats, export);
-		if (export_st->st._9p == NULL) {
-			success = false;
-			errormsg = "Export does not have any 9p activity";
-		}
-	}
-	dbus_message_iter_next(args);
-	if (success)
-		success = arg_9p_op(args, &opcode, &errormsg);
-	gsh_dbus_status_reply(&iter, success, errormsg);
-	if (success)
-		server_dbus_9p_opstats(export_st->st._9p, opcode, &iter);
-
-	if (export != NULL)
-		put_gsh_export(export);
-	return true;
-}
-
-static struct gsh_dbus_method export_show_9p_op_stats = {
-	.name = "Get9pOpStats",
-	.method = get_9p_export_op_stats,
-	.args = { EXPORT_ID_ARG, _9P_OP_ARG, STATUS_REPLY, TIMESTAMP_REPLY,
-		  OP_STATS_REPLY, END_ARG_LIST }
-};
-#endif
-
 static struct gsh_dbus_method export_show_total_ops = {
 	.name = "GetTotalOPS",
 	.method = get_nfsv_export_total_ops,
@@ -3021,10 +2942,6 @@ static struct gsh_dbus_method *export_stats_methods[] = {
 	&export_show_v41_layouts,
 	&export_show_v42_layouts,
 	&export_show_total_ops,
-#ifdef _USE_9P
-	&export_show_9p_io,
-	&export_show_9p_op_stats,
-#endif
 	&global_show_total_ops,
 	&global_show_fast_ops,
 	&mdcache_show,
@@ -3170,14 +3087,16 @@ static void queue_deleg_transition_handler(struct fridgethr_context *ctx)
 
 	struct gsh_export *export = ctx->arg;
 	state_t *state;
-	struct glist_head *glist, *glistn;
-	sockaddr_t ip_address;
+	struct glist_head *glist;
 	struct req_op_context op_context;
-	char *src = NULL;
 	nfs_client_id_t *clientid = NULL;
 	struct state_deleg *deleg = NULL;
 	bool write_delegated = false;
 	bool read_delegated = false;
+	struct gsh_client *gc = NULL;
+
+	if (export == NULL)
+		return;
 
 	/* Initializing the op_context with export and fsal_export */
 	init_op_context_simple(&op_context, export, export->fsal_export);
@@ -3188,11 +3107,16 @@ static void queue_deleg_transition_handler(struct fridgethr_context *ctx)
 	 * delegations need to be recalled. Recall a delegation if the
 	 * delegation option was disabled in the config
 	 */
-	glist_for_each_safe(glist, glistn, &export->exp_state_list) {
+	PTHREAD_RWLOCK_rdlock(&export->exp_lock);
+
+	glist_for_each(glist, &export->exp_state_list) {
 		struct fsal_obj_handle *obj = NULL;
 		state_owner_t *owner = NULL;
 
 		state = glist_entry(glist, state_t, state_export_list);
+
+		if (state->state_type != STATE_TYPE_DELEG)
+			continue;
 
 		if (!get_state_obj_export_owner_refs(state, &obj, NULL,
 						     &owner)) {
@@ -3207,30 +3131,13 @@ static void queue_deleg_transition_handler(struct fridgethr_context *ctx)
 		/* Check only the delegation states */
 		if (state->state_type == STATE_TYPE_DELEG) {
 			clientid = owner->so_owner.so_nfs4_owner.so_clientrec;
-			src = clientid->gsh_client->hostaddr_str;
-
-			ip_str_to_sockaddr(COMPONENT_FSAL, src, &ip_address);
-
-			if (isMidDebug(COMPONENT_FSAL)) {
-				char scratch[SOCK_NAME_MAX];
-				struct display_buffer dspbuf = {
-					sizeof(scratch), scratch, scratch
-				};
-				display_sockip(&dspbuf, &ip_address);
-			}
-
-			/* Set the export and client IP address for the state
-			 * so that export_check_access() can evaluate the
-			 * effective options.
-			 */
-
-			op_ctx->ctx_export = export;
-			op_ctx->caller_addr = &ip_address;
+			gc = clientid->gsh_client;
+			op_ctx->caller_addr = &gc->cl_addrbuf;
 
 			/* Check the effective option derived from
 			 * EXPORT_DEFAULT, EXPORT, CLIENT block
 			 */
-			export_check_access();
+			export_check_access_locked();
 
 			deleg = &state->state_data.deleg;
 
@@ -3272,6 +3179,10 @@ static void queue_deleg_transition_handler(struct fridgethr_context *ctx)
 		/* Release the owner */
 		dec_state_owner_ref(owner);
 	}
+
+	PTHREAD_RWLOCK_unlock(&export->exp_lock);
+
+	release_op_context();
 }
 
 int async_deleg_transition_handler(struct fridgethr *fr,
@@ -3279,11 +3190,20 @@ int async_deleg_transition_handler(struct fridgethr *fr,
 {
 	int rc = 0;
 
+	/* Take export reference here which will be released
+	 * by release_op_context() by the worker thread.
+	 */
+	get_gsh_export_ref(probe_exp);
+
 	rc = fridgethr_submit(fr, queue_deleg_transition_handler, probe_exp);
 
-	if (rc != 0)
+	if (rc != 0) {
+		/* Release the export reference */
+		put_gsh_export(probe_exp);
+
 		LogFullDebug(COMPONENT_FSAL, "fridgethr submit returned rc %d",
 			     rc);
+	}
 
 	return rc;
 }
@@ -3394,70 +3314,6 @@ bool grpc_export_get_v42_io(uint16_t export_id, struct grpc_iostats *read_out,
 		errmsg_len, server_grpc_fill_v42_iostats,
 		"Export does not have any NFSv4.2 activity");
 }
-
-#ifdef _USE_9P
-/**
- * @brief Retrieve per-export 9P I/O statistics.
- */
-bool grpc_export_get_9p_io(uint16_t export_id, struct grpc_iostats *read_out,
-			   struct grpc_iostats *write_out,
-			   struct timespec *time_out, bool *success,
-			   char *errmsg, size_t errmsg_len)
-{
-	return grpc_export_get_version_io(
-		export_id, read_out, write_out, time_out, success, errmsg,
-		errmsg_len, server_grpc_fill_9p_iostats,
-		"Export does not have any NFSv4.2 activity");
-}
-
-/**
- * @brief Retrieve per-export 9P operation statistics.
- */
-bool grpc_export_get_9p_opstats(uint32_t export_id, const char *opname,
-				struct grpc_op_stats *op_out,
-				struct timespec *time_out, bool *success,
-				char *errmsg, size_t errmsg_len)
-{
-	struct gsh_export *export = NULL;
-	struct export_stats *export_st = NULL;
-	uint8_t opcode;
-	const char *errormsg = "OK";
-
-	*success = true;
-
-	export = get_gsh_export(export_id);
-	if (export == NULL) {
-		*success = false;
-		errormsg = "No export available";
-		goto out;
-	}
-
-	export_st = container_of(export, struct export_stats, export);
-
-	if (export_st->st._9p == NULL) {
-		*success = false;
-		errormsg = "Export does not have any 9p activity";
-		goto out_put;
-	}
-
-	if (!grpc_parse_9p_opname(opname, &opcode)) {
-		*success = false;
-		errormsg = "arg not a known 9P operation";
-		goto out_put;
-	}
-
-	server_grpc_fill_9p_opstats(&export_st->st, opcode, op_out);
-
-	*time_out = export->last_update;
-
-out_put:
-	put_gsh_export(export);
-
-out:
-	snprintf(errmsg, errmsg_len, "%s", errormsg);
-	return true;
-}
-#endif
 
 /**
  * @brief Retrieves NFSMon I/O statistics for the specified export.

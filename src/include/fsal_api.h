@@ -184,7 +184,7 @@ extern struct gsh_refstr *no_export;
  *	Method code can reference through 'op_ctx' e.g.
  *
  * @code{.c}
- * if (op_ctx->req_type == 9P) { ... }
+ * if (op_ctx->req_type == NFS_REQUEST) { ... }
  * @endcode
  *
  */
@@ -354,7 +354,7 @@ extern struct gsh_refstr *no_export;
  * rules), increment the minor version
  */
 
-#define FSAL_MINOR_VERSION 0
+#define FSAL_MINOR_VERSION 1
 
 /* Forward references for object methods */
 
@@ -413,9 +413,6 @@ enum request_type {
 	UNKNOWN_REQUEST,
 	NFS_REQUEST,
 	NFS_RELATED,
-#ifdef _USE_9P
-	_9P_REQUEST,
-#endif /* _USE_9P */
 };
 
 /**
@@ -496,7 +493,7 @@ struct req_op_context {
 					   unknown/not applicable. */
 	uint32_t nfs_vers; /*< NFS protocol version of request */
 	uint32_t nfs_minorvers; /*< NFSv4 minor version */
-	enum request_type req_type; /*< request_type NFS | 9P */
+	enum request_type req_type; /*< request_type NFS */
 	struct gsh_client *client; /*< client host info including stats */
 	struct gsh_export *ctx_export; /*< current export, this MUST only
 					    be changed by one of the functions
@@ -521,6 +518,11 @@ struct req_op_context {
 	} flags;
 	bool export_conditional_log; /* conditional log enable for export */
 	bool client_conditional_log; /* conditional log enable for client */
+#ifdef USE_MACOS_QUIRKS
+	/* @todo Remove with the last macOS quirk. */
+	bool client_is_macos; /*< The request came on an NFSv4.1 session of
+				  a client that identified itself as macOS */
+#endif
 };
 
 /**
@@ -1583,7 +1585,7 @@ typedef enum fsal_dir_result (*fsal_readdir_cb)(const char *name,
  *
  * The way this is accomplished is the FSAL requests the caller to make an
  * additional call to read2 or write2 with the same fsal_io_arg after the
- * caller has resumed the NFS or 9P request that triggered the read2 or write2
+ * caller has resumed the NFS request that triggered the read2 or write2
  * call. The FSAL will then perform this additional operation, and make another
  * read/write done callback.
  *
@@ -2643,7 +2645,7 @@ struct fsal_obj_ops {
  * thus should only be called with a share state. The st_lock must be held.
  *
  * This MAY be used to open a file the first time if there is no need for
- * open by name or create semantics. One example would be 9P lopen.
+ * open by name or create semantics.
  *
  * @param[in] obj_hdl     File on which to operate
  * @param[in] state       state_t to use for this operation
@@ -2905,6 +2907,26 @@ struct fsal_obj_ops {
 
 	bool (*is_referral)(struct fsal_obj_handle *obj_hdl,
 			    struct fsal_attrlist *attrs, bool cache_attrs);
+
+	/**
+ * @brief Get the named attribute directory of an object
+ *
+ * This implements NFSv4 OPENATTR. The directory's entries are the object's
+ * named attributes, which are opened, read and written like files.
+ *
+ * @param[in]  obj_hdl    Object whose named attributes are wanted
+ * @param[in]  createdir  Create the directory if the object has none
+ * @param[out] attrdir    The named attribute directory
+ * @param[out] attrs_out  Optional attributes of the directory
+ *
+ * @return FSAL status; ERR_FSAL_NOENT if there is no directory and
+ *         createdir is false.
+ */
+
+	fsal_status_t (*openattr)(struct fsal_obj_handle *obj_hdl,
+				  bool createdir,
+				  struct fsal_obj_handle **attrdir,
+				  struct fsal_attrlist *attrs_out);
 
 	/**@{*/
 

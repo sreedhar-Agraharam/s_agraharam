@@ -114,9 +114,6 @@ static struct config_item_list protocols[] = {
 	CONFIG_LIST_TOK("nfsrdma", CORE_OPTION_NFS_RDMA),
 	CONFIG_LIST_TOK("rpcrdma", CORE_OPTION_NFS_RDMA),
 #endif
-#ifdef _USE_9P
-	CONFIG_LIST_TOK("9p", CORE_OPTION_9P),
-#endif
 	CONFIG_LIST_EOL
 };
 
@@ -224,31 +221,6 @@ static int cluster_members_adder(const char *token, enum term_type type_hint,
 	return rc;
 }
 
-#ifdef ENABLE_CLUSTER_QOS
-void populate_cqos_hosts(void)
-{
-	struct glist_head *glist;
-	struct base_client_entry *client;
-	struct cqos_ceph_nodes *cli;
-
-	if (glist_empty(&nfs_param.core_param.cluster_members))
-		return;
-
-	glist_for_each(glist, &nfs_param.core_param.cluster_members) {
-		client = glist_entry(glist, struct base_client_entry, cle_list);
-
-		cli = gsh_calloc(1, sizeof(struct cqos_ceph_nodes),
-				 MEM_COMP_QOS);
-		glist_init(&cli->node_list);
-		cli->fd = -1;
-		cli->clnt = NULL;
-
-		cli->node_addr = client->cidr->ip_addr;
-
-		glist_add_tail(&cqos_hosts, &cli->node_list);
-	}
-}
-#endif
 /**
  * @brief Initialize a core_param block
  *
@@ -284,16 +256,13 @@ static int core_commit(void *node, void *link_mem, void *self_struct,
 
 	remove_self_cluster_members();
 
-#ifdef ENABLE_CLUSTER_QOS
-	/*
-	 * Cluster QoS global structures needs to be initialized
-	 * with cluster_members details
-	 */
-	populate_cqos_hosts();
-#endif
-
 	Log_ClientList_Level(COMPONENT_CONFIG, NIV_INFO, "Cluster_Members",
 			     &nfs_param.core_param.cluster_members);
+
+	/* NOTE: qos_core_commit will call populate_cqos_hosts after core
+	 *       paramaters have been fully processed. This ordering is
+	 *       required so the Cluster_Members parameter has been processed.
+	 */
 
 	PTHREAD_RWLOCK_unlock(&nfs_core_lock);
 
@@ -349,6 +318,14 @@ static int core_update(void *node, void *link_mem, void *self_struct,
 		errcnt++;
 	}
 
+	if (updates->rpc.tcp_zerocopy_enabled !=
+	    NFS_pcp.rpc.tcp_zerocopy_enabled) {
+		LogWarn(COMPONENT_CONFIG,
+			"NFS_CORE_PARAM Tcp_Zerocopy_Enabled can not be updated.");
+		err_type->invalid = true;
+		errcnt++;
+	}
+
 	/* Verify Cluster_Memners doesn't change from empty to non-empty or
 	 * reverse. It is valid for the list to ONLY be a single address that is
 	 * the node's address as a way of reducing from clustered to
@@ -384,8 +361,9 @@ static int core_update(void *node, void *link_mem, void *self_struct,
 			 * have actually been done inside ntirpc so let's just
 			 * abort.
 			 */
-			LogFatal(COMPONENT_CONFIG,
-				 "NFS_CORE_PARAM Update of RPC parameters failed.");
+			LogFatal(
+				COMPONENT_CONFIG,
+				"NFS_CORE_PARAM Update of RPC parameters failed.");
 		}
 	}
 
@@ -397,14 +375,20 @@ static int core_update(void *node, void *link_mem, void *self_struct,
 	FreeClientList(&NFS_pcp.cluster_self, FreeCoreClient);
 	remove_self_cluster_members();
 
+	Log_ClientList_Level(COMPONENT_CONFIG, NIV_INFO, "Cluster_Members",
+			     &nfs_param.core_param.cluster_members);
+
 #ifdef ENABLE_CLUSTER_QOS
 	/*
-	 * Cluster QoS global structures needs to be updated with
-	 * cluster_members details
+	 * Cluster QoS global structures needs to be updated
+	 * with cluster_members details.
+	 *
+	 * NOTE: QOS_DEFAULT_CONFIG parameters are NOT dynamically updateable
+	 *       but Cluster QoS uses Cluster_Members and DOES support dynamic
+	 *       update of cqos_hosts, so we need to handle that here.
 	 */
-	/** @todo FSF:
-	 * populate_cqos_hosts();
-	 */
+	if (qos_block_config.enable_cluster_qos)
+		populate_cqos_hosts();
 #endif
 
 out:
@@ -496,9 +480,6 @@ static struct config_item core_params[] = {
 	CONF_ITEM_UI32("NFSACL_Program", 1, INT32_MAX, NFSACLPROG,
 		       nfs_core_param, program[P_NFSACL]),
 #endif
-	CONF_ITEM_DEPRECATED(
-		"Nb_Worker",
-		"This parameter has been replaced with _9P { Nb_Worker}"),
 	CONF_ITEM_BOOL("Drop_IO_Errors", false, nfs_core_param, drop_io_errors),
 	CONF_ITEM_BOOL("Drop_Inval_Errors", false, nfs_core_param,
 		       drop_inval_errors),
@@ -557,6 +538,11 @@ static struct config_item core_params[] = {
 		       rpc.gss.max_ctx),
 	CONF_ITEM_UI32("RPC_GSS_Max_GC", 1, 1024 * 1024, 200, nfs_core_param,
 		       rpc.gss.max_gc),
+	CONF_ITEM_BOOL("Tcp_Zerocopy_Enabled", NFS_TCP_ZEROCOPY_ENABLED,
+			nfs_core_param, rpc.tcp_zerocopy_enabled),
+	CONF_ITEM_UI32("Tcp_Zerocopy_Min_Bytes", 4096, 1048576 * 9,
+			NFS_TCP_ZEROCOPY_MIN_BYTES, nfs_core_param,
+		       rpc.tcp_zerocopy_min_bytes),
 	CONF_ITEM_I64("Blocked_Lock_Poller_Interval", 0, 180, 10,
 		      nfs_core_param, blocked_lock_poller_interval),
 	CONF_ITEM_LIST("NFS_Protocols", DEFAULT_PROTOCOLS, protocols,
@@ -691,12 +677,83 @@ static struct config_item_list qos_types_supported[] = {
 	CONFIG_LIST_EOL
 };
 
+static int qos_core_commit(void *node, void *link_mem, void *self_struct,
+			   struct config_error_type *err_type)
+{
+	struct qos_block_config *qos_block_config = self_struct;
+	int rc;
+
+	LogDebug(COMPONENT_CONFIG, "QOS_DEFAULT_CONFIG commit");
+
+	PTHREAD_RWLOCK_wrlock(&nfs_core_lock);
+
+	/* Test if we have not enabled qos but enabled cluster qos */
+	if (!qos_block_config->enable_qos &&
+	    qos_block_config->enable_cluster_qos) {
+		LogCrit(COMPONENT_CONFIG,
+			"Cannot enable Cluster QOS without QOS enabled");
+		err_type->invalid = true;
+		/* Not fatal if Ganesha not started with -x option, so disable
+		 * cluster qos.
+		 */
+		qos_block_config->enable_cluster_qos = false;
+		rc = 1;
+		goto exit;
+	}
+
+	/* If we have enabled qos but not explicitly set enable_cluster_qos,
+	 * we want to change the default setting to true IF and only IF
+	 * Cluster_Members is not empty.
+	 *
+	 * If cluster qos is explicitly enabled but Cluster_Members is empty we
+	 * want to report an error.
+	 */
+	if (qos_block_config->enable_qos &&
+	    (qos_block_config->qos_options_set &
+	     QOS_OPTION_ENABLE_CLUSTER_QOS) == 0 &&
+	    (!glist_empty(&NFS_pcp.cluster_members) ||
+	     !glist_empty(&NFS_pcp.cluster_self))) {
+		/* Override default */
+		qos_block_config->enable_cluster_qos = true;
+	} else if (qos_block_config->enable_cluster_qos &&
+		   glist_empty(&NFS_pcp.cluster_members) &&
+		   glist_empty(&NFS_pcp.cluster_self)) {
+		LogCrit(COMPONENT_CONFIG,
+			"Cannot enable Cluster QOS without configuring Cluster_Members list in NFS_CORE_PAREAM");
+		err_type->invalid = true;
+		/* Not fatal if Ganesha not started with -x option, so disable
+		 * cluster qos.
+		 */
+		qos_block_config->enable_cluster_qos = false;
+		rc = 1;
+		goto exit;
+	}
+
+#ifdef ENABLE_CLUSTER_QOS
+	/*
+	 * Cluster QoS global structures needs to be initialized
+	 * with cluster_members details
+	 */
+	if (qos_block_config->enable_cluster_qos)
+		populate_cqos_hosts();
+#endif
+
+	rc = 0;
+
+exit:
+
+	PTHREAD_RWLOCK_unlock(&nfs_core_lock);
+
+	return rc;
+}
+
 static struct config_item qos_global_params[] = {
 	CONF_ITEM_BOOL("enable_qos", false, qos_block_config, enable_qos),
 
 #if ENABLE_CLUSTER_QOS
-	CONF_ITEM_BOOL("enable_cluster_qos", true, qos_block_config,
-		       enable_cluster_qos),
+	CONF_ITEM_BOOL_SET("enable_cluster_qos", false, qos_block_config,
+			   enable_cluster_qos, QOS_OPTION_ENABLE_CLUSTER_QOS,
+			   qos_options_set),
 	CONF_ITEM_UI32("cqos_msg_interval", CQOS_MIN_MSGTIME, CQOS_MAX_MSGTIME,
 		       CQOS_DEF_MSGTIME, qos_block_config, cqos_msg_interval),
 #endif
@@ -794,7 +851,7 @@ struct config_block qos_core = {
 	.blk_desc.flags = CONFIG_UNIQUE, /* too risky to have more */
 	.blk_desc.u.blk.init = noop_conf_init,
 	.blk_desc.u.blk.params = qos_global_params,
-	.blk_desc.u.blk.commit = noop_conf_commit,
+	.blk_desc.u.blk.commit = qos_core_commit,
 	.mem_comp = MEM_COMP_CONFIG
 };
 
@@ -938,6 +995,15 @@ static struct config_item version4_params[] = {
 		       allow_numeric_owners),
 	CONF_ITEM_BOOL("Only_Numeric_Owners", false, nfs_version4_parameter,
 		       only_numeric_owners),
+#ifdef USE_MACOS_QUIRKS
+	/* @todo Remove with the last macOS quirk. */
+	CONF_ITEM_BOOL("macOS_quirks_only_for_macOS_clients", true,
+		       nfs_version4_parameter,
+		       macos_quirks_only_for_macos_clients),
+	/* @todo Remove once macOS is fixed. */
+	CONF_ITEM_BOOL("macOS_quirk_pad_handles", false, nfs_version4_parameter,
+		       macos_quirk_pad_handles),
+#endif
 	CONF_ITEM_BOOL("Delegations", false, nfs_version4_parameter,
 		       allow_delegations),
 	CONF_ITEM_UI32("Deleg_Recall_Retry_Delay", 0, 10,

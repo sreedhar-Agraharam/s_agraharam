@@ -1182,7 +1182,7 @@ fsal_status_t mdc_try_get_cached(mdcache_entry_t *mdc_parent, const char *name,
 	*entry = NULL;
 
 	/* If aren't caching dirents, return stale */
-	if (get_readdir_mode() == FSAL_RDDIR_CHUNK_NEVER)
+	if (mdc_readdir_mode(mdc_parent) == FSAL_RDDIR_CHUNK_NEVER)
 		return fsalstat(ERR_FSAL_STALE, 0);
 
 	/* If the dirent cache is untrustworthy, don't even ask it */
@@ -1286,7 +1286,7 @@ fsal_status_t mdc_lookup(mdcache_entry_t *mdc_parent, const char *name,
 
 	PTHREAD_RWLOCK_rdlock(&mdc_parent->content_lock);
 
-	if (get_readdir_mode() == FSAL_RDDIR_CHUNK_NEVER) {
+	if (mdc_readdir_mode(mdc_parent) == FSAL_RDDIR_CHUNK_NEVER) {
 		/* We aren't caching dirents; call directly.
 		 * NOTE: Technically we will call mdc_lookup_uncached not
 		 *       holding the content_lock write as required, however
@@ -1612,7 +1612,7 @@ void mdcache_dirent_remove(mdcache_entry_t *parent, const char *name)
 #endif
 	/* Only remove if we are doing dirent caching and the cache is not empty
 	 */
-	if (get_readdir_mode() == FSAL_RDDIR_CHUNK_ALWAYS &&
+	if (mdc_readdir_mode(parent) == FSAL_RDDIR_CHUNK_ALWAYS &&
 	    avltree_size(&parent->fsobj.fsdir.avl.t) != 0) {
 		mdcache_dir_entry_t *dirent;
 
@@ -2072,15 +2072,6 @@ void place_new_dirent(mdcache_entry_t *parent_dir,
 		int i = 0;
 		uint32_t split_count = mdcache_param.dir.avl_chunk_split / 2;
 
-		split = mdcache_get_chunk(parent_dir, chunk, 0);
-		split->next_ck = chunk->next_ck;
-
-		LogFullDebugAlt(COMPONENT_NFS_READDIR, COMPONENT_MDCACHE,
-				"Split next_ck=%" PRIx64, split->next_ck);
-
-		/* Make sure this chunk is in the MRU of L1 */
-		lru_bump_chunk(split);
-
 		/* Scan the list to find what will be the first dirent in the
 		 * new split chunk.
 		 */
@@ -2093,7 +2084,26 @@ void place_new_dirent(mdcache_entry_t *parent_dir,
 			}
 		}
 
-		assert(here != NULL);
+		if (here == NULL) {
+			/* num_entries must equal the length of the dirent list.
+			 * If it has drifted above it, resync and skip the split
+			 * instead of dereferencing a NULL dirent.
+			 */
+			LogCrit(COMPONENT_MDCACHE,
+				"Chunk %p of directory %p counts %d entries but holds %d; not splitting",
+				chunk, parent_dir, chunk->num_entries, i);
+			chunk->num_entries = i;
+			goto split_done;
+		}
+
+		split = mdcache_get_chunk(parent_dir, chunk, 0);
+		split->next_ck = chunk->next_ck;
+
+		LogFullDebugAlt(COMPONENT_NFS_READDIR, COMPONENT_MDCACHE,
+				"Split next_ck=%" PRIx64, split->next_ck);
+
+		/* Make sure this chunk is in the MRU of L1 */
+		lru_bump_chunk(split);
 
 		LogFullDebugAlt(COMPONENT_NFS_READDIR, COMPONENT_MDCACHE,
 				"Splitting chunk %p for directory %p at %s",
@@ -2128,6 +2138,7 @@ void place_new_dirent(mdcache_entry_t *parent_dir,
 				"Chunk next_ck=%" PRIx64, chunk->next_ck);
 	}
 
+split_done:
 	new_dir_entry->flags |= DIR_ENTRY_SORTED;
 	invalidate_chunks = false;
 
@@ -3250,6 +3261,20 @@ again:
 
 			status = mdc_lookup_uncached(directory, dirent->name,
 						     &entry, NULL);
+
+			if (status.major == ERR_FSAL_NOENT) {
+				/* Removed outside of Ganesha since it was
+				 * cached. Drop the dirent and carry on, as for
+				 * a stale entry below; we hold the write lock.
+				 */
+				LogFullDebugAlt(
+					COMPONENT_NFS_READDIR,
+					COMPONENT_MDCACHE,
+					"Dropping dirent %s, no longer exists",
+					dirent->name);
+				avl_dirent_set_deleted(directory, dirent);
+				continue;
+			}
 
 			if (FSAL_IS_ERROR(status)) {
 				mdcache_lru_unref_chunk(chunk);

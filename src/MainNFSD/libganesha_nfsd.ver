@@ -139,6 +139,9 @@
   gsh_dbus_register_path;
   gsh_dbus_broadcast;
   gsh_dbus_status_reply;
+  gsh_reflist_alloc;
+  gsh_reflist_put;
+  gsh_reflist_release;
   gsh_refstr_alloc;
   gsh_refstr_put;
   gsh_refstr_release;
@@ -174,6 +177,7 @@
   lookup_fsal;
   lookup_fsid;
   lookup_fsid_locked;
+  macos_quirk_applies;
   LogMallocFailure;
   mdcache_lru_release_entries;
   mdcache_param;
@@ -282,6 +286,7 @@
   set_saved_entry;
   SetNameFunction;
   sprint_sockip;
+  start_crash_handler_monitor;
   start_fsals;
   state_err_str;
   strlcpy;

@@ -226,7 +226,7 @@ enum nfs_req_result nfs4_op_lock(struct nfs_argop4 *op, compound_data_t *data,
 		memcpy(refer.session, data->session->session_id,
 		       sizeof(sessionid4));
 		refer.sequence = data->sequence;
-		refer.slot = data->slotid;
+		refer.slotid = data->slotid;
 	}
 
 	res_LOCK4->status = nfs4_sanity_check_FH(data, REGULAR_FILE, false);
@@ -755,6 +755,7 @@ check_seqid:
 		pblock_data->sbd_prot.sbd_v4.snbd_last_poll_time = time(NULL);
 		pblock_data->sbd_prot.sbd_v4.snbd_notified_eligible_time = 0;
 	}
+	conflict_desc = lock_desc;
 	/* Now we have a lock owner and a stateid.  Go ahead and push
 	 * lock into SAL (and FSAL). */
 	state_status = state_lock(obj, lock_owner, lock_state, blocking,

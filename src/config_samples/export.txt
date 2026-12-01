@@ -22,7 +22,7 @@
 #				content
 #			NONE allows no access at all
 #
-# Protocols (3,4)	The Protocols allowed. NFSV3, NFSV4, and 9P may be
+# Protocols (3,4)	The Protocols allowed. NFSV3, NFSV4 may be
 #			specified. 3, 4, V3, V4, NFS3, and NFS4 may also be
 #			used.
 #
@@ -132,6 +132,17 @@ EXPORT_DEFAULTS
 #					These options may be used to restrict
 #					the offsets within files.
 #
+# Force_Create_Mode (0)		Mode bits OR'd into every new regular file,
+#				as Samba's "force create mode". While not 0,
+#				SETATTR can change only the execute bits.
+# Force_Directory_Mode (0)	The same, for directories.
+#
+# Create_Mask (07777)		Mode bits a new regular file can keep, as
+#				Samba's "create mask". Applied before
+#				Force_Create_Mode. While not 07777, SETATTR
+#				is limited in the same way.
+# Directory_Mask (07777)	The same, for directories.
+#
 # DisableDirChaching (false)   Disable directory chaching for this export.
 #                              If set to true, directory entries will not be
 #                              cached. This option helps in certain cases like
@@ -196,6 +207,11 @@ EXPORT
 	#
 	# HA_Proxy_Protocol (with_ha_proxy, without_ha_proxy, any) Constraints
 	#                        Clients by usage of HA PROXY protocol
+	#
+	# macOS_quirk_named_attr_NVERIFY, macOS_quirk_named_attr_truncate,
+	# macOS_quirk_mounted_on_fileid (false)
+	#			macOS client workarounds. See
+	#			ganesha-export-config(8).
 	#
 	# Clients (required)	The list of clients these export permissions
 	#			apply to. Clients may be specified by hostname,
