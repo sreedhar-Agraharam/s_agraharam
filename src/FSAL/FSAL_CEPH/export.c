@@ -545,7 +545,4 @@ void export_ops_init(struct export_ops *ops)
 	ops->fs_acl_support = fs_acl_support;
 #endif /* CEPHFS_POSIX_ACL */
 	ops->fs_supported_attrs = fs_supported_attrs;
-#ifdef CEPH_PNFS
-	export_ops_pnfs(ops);
-#endif /* CEPH_PNFS */
 }

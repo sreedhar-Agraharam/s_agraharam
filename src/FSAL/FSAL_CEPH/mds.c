@@ -44,47 +44,12 @@
 static const size_t BIGGEST_PATTERN = 1024;
 
 /**
- * @file   FSAL_CEPH/mds.c
- * @author Adam C. Emerson <aemerson@linuxbox.com>
- * @date Wed Oct 22 13:24:33 2014
- *
- * @brief pNFS Metadata Server Operations for the Ceph FSAL
- *
- * This file implements the layoutget, layoutreturn, layoutcommit,
- * getdeviceinfo, and getdevicelist operations and export query
- * support for the Ceph FSAL.
- */
-
-static bool initiate_recall(vinodeno_t vi, bool write, void *opaque)
-{
-	/* The private 'full' object handle */
-	struct ceph_handle *handle = (struct ceph_handle *)opaque;
-	/* Return code from upcall operation */
-	state_status_t status = STATE_SUCCESS;
-	struct gsh_buffdesc key = { .addr = &handle->vi,
-				    .len = sizeof(vinodeno_t) };
-	struct pnfs_segment segment = {
-		.offset = 0,
-		.length = UINT64_MAX,
-		.io_mode = (write ? LAYOUTIOMODE4_RW : LAYOUTIOMODE4_READ)
-	};
-
-	status = handle->up_ops->layoutrecall(&key, LAYOUT4_NFSV4_1_FILES,
-					      false, &segment, NULL, NULL);
-
-	if (status != STATE_SUCCESS)
-		return false;
-
-	return true;
-}
-
-/**
  * @brief Describe a Ceph striping pattern
  *
  * At present, we support a files based layout only.  The CRUSH
  * striping pattern is a-periodic
  *
- * @param[in]  export_pub   Public export handle
+ * @param[in]  fsal_hdl     operation called fsal ops
  * @param[out] da_addr_body Stream we write the result to
  * @param[in]  type         Type of layout that gave the device
  * @param[in]  notify_types Notification types requested by the client
@@ -95,19 +60,21 @@ static bool initiate_recall(vinodeno_t vi, bool write, void *opaque)
  * @return Valid error codes in RFC 5661, p. 365.
  */
 
-static nfsstat4 getdeviceinfo(struct fsal_export *export_pub, XDR *da_addr_body,
+static nfsstat4 getdeviceinfo(struct fsal_module *fsal_hdl, XDR *da_addr_body,
 			      const layouttype4 type,
 			      const bitmap4 *notify_types,
 			      bitmap4 *notification,
 			      const struct pnfs_deviceid *deviceid)
 {
-	/* Full 'private' export */
+
 	struct ceph_export *export =
-		container_of(export_pub, struct ceph_export, export);
+		container_of(op_ctx->fsal_export, struct ceph_export, export);
 	/* The number of Ceph OSDs in the cluster */
 	unsigned int num_osds = ceph_ll_num_osds(export->cmount);
-	/* Minimal information needed to get layout info */
+	(void)fsal_hdl;
+	/* deviceid.devid is the inode number:resolve to Inode for libcephfs */
 	vinodeno_t vinode;
+	struct Inode *in = NULL;
 	/* Structure containing the storage parameters of the file within
 	   the Ceph cluster. */
 	struct ceph_file_layout file_layout;
@@ -119,6 +86,7 @@ static nfsstat4 getdeviceinfo(struct fsal_export *export_pub, XDR *da_addr_body,
 	size_t osd = 0;
 	/* NFSv4 status code */
 	nfsstat4 nfs_status = 0;
+	int rc =0;
 
 	vinode.ino.val = deviceid->devid;
 	vinode.snapid.val = CEPH_NOSNAP;
@@ -129,10 +97,21 @@ static nfsstat4 getdeviceinfo(struct fsal_export *export_pub, XDR *da_addr_body,
 		return NFS4ERR_UNKNOWN_LAYOUTTYPE;
 	}
 
+	/* Modern libcephfs layout APIs take Inode *, not vinodeno_t. */
+
+	rc = ceph_ll_lookup_inode(export->cmount, vinode.ino, &in);
+	if(rc < 0)
+	{
+		LogCrit(COMPONENT_PNFS,"Failed to lookup inode for device %" PRIu64 ": %d", deviceid->devid,rc);
+		return posix2nfs4_error(-rc);
+
+	}
+ 
 	/* Retrieve and calculate storage parameters of layout */
 	memset(&file_layout, 0, sizeof(struct ceph_file_layout));
-	if (ceph_ll_file_layout(export->cmount, vinode, &file_layout) != 0) {
+	if (ceph_ll_file_layout(export->cmount, in, &file_layout) != 0) {
 		LogCrit(COMPONENT_PNFS, "Failed to get Ceph layout for inode");
+		ceph_ll_put(export->cmount, in);
 		return NFS4ERR_SERVERFAULT;
 	}
 
@@ -153,22 +132,31 @@ static nfsstat4 getdeviceinfo(struct fsal_export *export_pub, XDR *da_addr_body,
 	}
 
 	for (stripe = 0; stripe < stripes; stripe++) {
-		uint32_t stripe_osd = stripe_osd =
-			ceph_ll_get_stripe_osd(export->cmount, vinode, stripe,
-					       &file_layout);
-		if (stripe_osd < 0) {
+
+		int stripe_osd_i;
+		uint32_t stripe_osd;
+
+		stripe_osd_i = ceph_ll_get_stripe_osd(export->cmount, in, stripe, &file_layout);
+
+		if (stripe_osd_i < 0) {
 			LogCrit(COMPONENT_PNFS,
 				"Failed to retrieve OSD for stripe %lu of file %" PRIu64
 				".  Error: %u",
-				stripe, deviceid->devid, -stripe_osd);
+				stripe, deviceid->devid, -stripe_osd_i);
+			ceph_ll_put(export->cmount, in);
 			return NFS4ERR_SERVERFAULT;
 		}
+		stripe_osd = (uint32_t)stripe_osd_i;
 		if (!inline_xdr_u_int32_t(da_addr_body, &stripe_osd)) {
 			LogCrit(COMPONENT_PNFS,
 				"Failed to encode OSD for stripe %lu.", stripe);
+			ceph_ll_put(export->cmount, in);
 			return NFS4ERR_SERVERFAULT;
 		}
 	}
+
+	ceph_ll_put(export->cmount, in);
+	in = NULL;
 
 	/* The number of OSDs in our cluster is the length of our
 	   array of multipath_lists */
@@ -297,19 +285,23 @@ static size_t fs_loc_body_size(struct fsal_export *export_pub)
  *
  * @return Size of the buffer needed for a ds_addr
  */
-static size_t fs_da_addr_size(struct fsal_export *export_pub)
+static size_t fs_da_addr_size(struct fsal_module *fsal_hdl)
 {
 	return 0x1400;
 }
 
 void export_ops_pnfs(struct export_ops *ops)
 {
-	ops->getdeviceinfo = getdeviceinfo;
 	ops->getdevicelist = getdevicelist;
 	ops->fs_layouttypes = fs_layouttypes;
 	ops->fs_layout_blocksize = fs_layout_blocksize;
 	ops->fs_maximum_segments = fs_maximum_segments;
 	ops->fs_loc_body_size = fs_loc_body_size;
+}
+
+void fsal_ops_pnfs(struct fsal_ops *ops)
+{
+	ops->getdeviceinfo = getdeviceinfo;
 	ops->fs_da_addr_size = fs_da_addr_size;
 }
 
@@ -379,10 +371,15 @@ static nfsstat4 layoutget(struct fsal_obj_handle *obj_pub, XDR *loc_body,
 	   of the layout we can support. */
 
 	memset(&file_layout, 0, sizeof(struct ceph_file_layout));
+	memset(&ds_wire, 0, sizeof(ds_wire));
 
-	ceph_ll_file_layout(export->cmount, handle->wire.vi, &file_layout);
+	if(ceph_ll_file_layout(export->cmount, handle->i, &file_layout) != 0)
+	{
+		LogCrit(COMPONENT_PNFS, "Failed to get Ceph layout");
+		return NFS4ERR_SERVERFAULT;
+	}
 	stripe_width = file_layout.fl_stripe_unit;
-	last_possible_byte = (BIGGEST_PATTERN * stripe_width) - 1;
+	last_possible_byte = (BIGGEST_PATTERN * (uint64_t)stripe_width) - 1;
 	forbidden_area.offset = last_possible_byte + 1;
 
 	/* Since the Linux kernel refuses to work with any layout that
@@ -478,18 +475,18 @@ static nfsstat4 layoutget(struct fsal_obj_handle *obj_pub, XDR *loc_body,
 	   above, this lets us generate the device address on the fly
 	   from the deviceid rather than storing it. */
 
-	deviceid.devid = handle->wire.vi.ino.val;
+	deviceid.devid = handle->key.hhdl.chk_ino;
 
 	/* We return exactly one filehandle, filling in the necessary
 	   information for the DS server to speak to the Ceph OSD
 	   directly. */
 
-	ds_wire.wire = handle->wire;
+	ds_wire.hhdl = handle->key.hhdl;
 	ds_wire.layout = file_layout;
-	ds_wire.snapseq = ceph_ll_snap_seq(export->cmount, handle->wire.vi);
+	ds_wire.snapseq = ceph_ll_snap_seq(export->cmount, handle->i);
 
 	nfs_status = FSAL_encode_file_layout(loc_body, &deviceid, util, 0, 0,
-					     &op_ctx->export->export_id, 1,
+					     &op_ctx->ctx_export->export_id, 1,
 					     &ds_desc, false);
 	if (nfs_status != NFS4_OK) {
 		LogCrit(COMPONENT_PNFS,
@@ -512,23 +509,13 @@ relinquish:
 
 	PTHREAD_RWLOCK_wrlock(&handle->handle.obj_lock);
 	if (res->segment.io_mode == LAYOUTIOMODE4_READ) {
-		if (--handle->rd_issued != 0) {
-			PTHREAD_RWLOCK_unlock(&handle->handle.obj_lock);
-			return nfs_status;
-		}
+		if (handle->rd_issued > 0)
+			--handle->rd_issued;
 	} else {
-		if (--handle->rd_issued != 0) {
-			PTHREAD_RWLOCK_unlock(&handle->handle.obj_lock);
-			return nfs_status;
+		if (handle->rw_issued > 0) {
+			--handle->rw_issued;
 		}
 	}
-
-#if 0
-	ceph_ll_return_rw(export->cmount, handle->wire.vi,
-			  res->segment.io_mode == LAYOUTIOMODE4_READ
-				? handle->rd_serial
-				: handle->rw_serial);
-#endif
 
 	PTHREAD_RWLOCK_unlock(&handle->handle.obj_lock);
 
@@ -551,12 +538,10 @@ relinquish:
 static nfsstat4 layoutreturn(struct fsal_obj_handle *obj_pub, XDR *lrf_body,
 			     const struct fsal_layoutreturn_arg *arg)
 {
-	/* The private 'full' export */
-	struct ceph_export *export =
-		container_of(op_ctx->fsal_export, struct ceph_export, export);
-	/* The private 'full' object handle */
 	struct ceph_handle *handle =
 		container_of(obj_pub, struct ceph_handle, handle);
+
+	(void)lrf_body;
 
 	/* Sanity check on type */
 	if (arg->lo_type != LAYOUT4_NFSV4_1_FILES) {
@@ -568,23 +553,14 @@ static nfsstat4 layoutreturn(struct fsal_obj_handle *obj_pub, XDR *lrf_body,
 	if (arg->dispose) {
 		PTHREAD_RWLOCK_wrlock(&handle->handle.obj_lock);
 		if (arg->cur_segment.io_mode == LAYOUTIOMODE4_READ) {
-			if (--handle->rd_issued != 0) {
-				PTHREAD_RWLOCK_unlock(&handle->handle.obj_lock);
-				return NFS4_OK;
+			if (handle->rd_issued > 0) {
+				--handle->rd_issued;
 			}
 		} else {
-			if (--handle->rd_issued != 0) {
-				PTHREAD_RWLOCK_unlock(&handle->handle.obj_lock);
-				return NFS4_OK;
+			if (handle->rw_issued > 0) {
+				--handle->rw_issued;
 			}
 		}
-
-#if 0
-		ceph_ll_return_rw(export->cmount, handle->wire.vi,
-				  arg->cur_segment.io_mode == LAYOUTIOMODE4_READ
-					? handle->rd_serial
-					: handle->rw_serial);
-#endif
 
 		PTHREAD_RWLOCK_unlock(&handle->handle.obj_lock);
 	}
@@ -633,22 +609,25 @@ static nfsstat4 layoutcommit(struct fsal_obj_handle *obj_pub, XDR *lou_body,
 		return NFS4ERR_UNKNOWN_LAYOUTTYPE;
 	}
 
+
+	memset(&stxold, 0, sizeof(stxold));
+	memset(&stxnew, 0, sizeof(stxnew));
+
 	/* A more proper and robust implementation of this would use
 	   Ceph caps, but we need to hack at the client to expose
 	   those before it can work. */
-	ceph_status = fsal_ceph_ll_getattr(export->cmount, handle->wire.vi,
+	ceph_status = fsal_ceph_ll_getattr(export->cmount, handle->i,
 					   &stxold,
 					   CEPH_STATX_SIZE | CEPH_STATX_MTIME,
-					   op_ctx->creds);
+					   &op_ctx->creds);
 	if (ceph_status < 0) {
 		LogCrit(COMPONENT_PNFS,
 			"Error %d in attempt to get attributes of file %" PRIu64
 			".",
-			-ceph_status, handle->wire.vi.ino.val);
+			-ceph_status, handle->key.hhdl.chk_ino);
 		return posix2nfs4_error(-ceph_status);
 	}
 
-	stxnew->stx_mask = 0;
 	if (arg->new_offset) {
 		if (stxold.stx_size < arg->last_write + 1) {
 			attrmask |= CEPH_SETATTR_SIZE;
@@ -659,30 +638,24 @@ static nfsstat4 layoutcommit(struct fsal_obj_handle *obj_pub, XDR *lou_body,
 	}
 
 	if (arg->time_changed &&
-	    (arg->new_time.seconds > stxold.stx_mtime ||
-	     (arg->new_time.seconds == stxold.stx_mtime &&
-	      arg->new_time.nseconds > stxold.stx_mtime_ns))) {
-		stxnew.stx_mtime = arg->new_time.seconds;
-		stxnew.stx_mtime_ns = arg->new_time.nseconds;
+	    (arg->new_time.seconds > stxold.stx_mtime.tv_sec ||
+	     (arg->new_time.seconds == stxold.stx_mtime.tv_sec &&
+	      arg->new_time.nseconds > (uint32_t)stxold.stx_mtime.tv_nsec))) {
+		stxnew.stx_mtime.tv_sec = arg->new_time.seconds;
+		stxnew.stx_mtime.tv_nsec = arg->new_time.nseconds;
 	} else {
-		struct timespec now;
-
-		ceph_status = clock_gettime(CLOCK_REALTIME, &now);
-		if (ceph_status != 0)
+		if (clock_gettime(CLOCK_REALTIME, &stxnew.stx_mtime) != 0)
 			return posix2nfs4_error(errno);
-		stxnew.stx_mtime = now.tv_sec;
-		stxnew.stx_mtime_ns = now.tv_nsec;
 	}
-
 	attrmask |= CEPH_SETATTR_MTIME;
 
-	ceph_status = fsal_ceph_ll_setattr(export->cmount, handle->wire.vi,
-					   &stxnew, attrmask, op_ctx->creds);
+	ceph_status = fsal_ceph_ll_setattr(export->cmount, handle->i,
+					   &stxnew, attrmask, &op_ctx->creds);
 	if (ceph_status < 0) {
 		LogCrit(COMPONENT_PNFS,
-			"Error %d in attempt to get attributes of file %" PRIu64
+			"Error %d in attempt to set attributes of file %" PRIu64
 			".",
-			-ceph_status, handle->wire.vi.ino.val);
+			-ceph_status, handle->key.hhdl.chk_ino);
 		return posix2nfs4_error(-ceph_status);
 	}
 

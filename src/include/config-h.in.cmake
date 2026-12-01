@@ -108,6 +108,8 @@
 #cmakedefine USE_FSAL_CEPH_GET_FS_CID 1
 #cmakedefine USE_FSAL_CEPH_REGISTER_CALLBACKS 1
 #cmakedefine USE_FSAL_CEPH_LOOKUP_VINO 1
+#cmakedefine USE_FSAL_CEPH_PNFS 1
+#cmakedefine CEPH_PNFS 1
 #cmakedefine USE_FSAL_RGW_MOUNT2 1
 #cmakedefine USE_FSAL_RGW_XATTRS 1
 #cmakedefine USE_FSAL_CEPH_FSCRYPT 1

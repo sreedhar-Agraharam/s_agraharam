@@ -116,6 +116,27 @@ clients_per_pool(uint16, range 0 to 64, default 1)
     make use of ceph client pool, and define how many ceph clients will be part
     of this pool.
 
+pnfs_mds(bool, default false)
+    **Experimental.** Advertise NFSv4.1 files-layout MDS support for Ceph FSAL
+    exports. Requires Ganesha to be built with ``-DUSE_FSAL_CEPH_PNFS=ON``.
+    Also enable ``NFSV4 { PNFS_MDS = true; }`` in the core config.
+pnfs_ds(bool, default false)
+    **Experimental.** Register this Ganesha instance as a files-layout data
+    server for Ceph. Requires ``-DUSE_FSAL_CEPH_PNFS=ON``. DS I/O is served
+    only for stripes whose primary OSD is local to this host
+    (``NFS4ERR_PNFS_IO_HOLE`` otherwise). Prefer colocating a Ganesha DS near
+    each OSD (or on OSD nodes).
+Experimental pNFS limitations
+--------------------------------------------------------------------------------
+When built with ``USE_FSAL_CEPH_PNFS``:
+* Only ``LAYOUT4_NFSV4_1_FILES`` is supported (not flex-files).
+* CRUSH placement is approximated with a fixed stripe pattern (max 1024).
+* No strong layout fencing/recall (Ceph ``hold_rw`` APIs are unavailable).
+* ``GETDEVICELIST`` returns EOF immediately; clients use ``GETDEVICEINFO``.
+* DS ``COMMIT`` is best-effort; clients should use ``LAYOUTCOMMIT`` via MDS.
+* Multipath device addresses are IPv4-only.
+* Not production-ready; intended for lab / early integration testing.
+
 CEPH_USERS {}
 --------------------------------------------------------------------------------
 CEPH_USERS includes one or more USERS{} blocks.
