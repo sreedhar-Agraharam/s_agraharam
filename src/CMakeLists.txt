@@ -47,7 +47,7 @@ set(GANESHA_MAJOR_VERSION 15)
 # Minor version is blank for development.  On release, it becomes ".0".  On a
 # stable maintenance branch, this becomes ".N" where N is monotonically
 # increasing starting at 1.3 Remember to include the "." !!
-set(GANESHA_MINOR_VERSION .13)
+set(GANESHA_MINOR_VERSION .14)
 
 IF(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
 set(GANESHA_BUILD_RELEASE 1)
@@ -337,6 +337,10 @@ goption(USE_GRPC "enable gRPC protocol support" OFF)
 # Workarounds for bugs in the macOS NFS client. Each one must also be turned
 # on in the config.
 option(USE_MACOS_QUIRKS "build workarounds for macOS NFS client bugs" OFF)
+
+# Tailnet identity in place of AUTH_SYS credentials, from a kernel-mode
+# tailscaled on the same host. Needs jansson; ganesha.conf must turn it on.
+option(USE_TAILSCALE_IDENTITY "build Tailscale identity support" OFF)
 
 goption(USE_NFSIDMAP "Use of libnfsidmap for name resolution" ON)
 option(ENABLE_ERROR_INJECTION "enable error injection" OFF)
@@ -1093,6 +1097,17 @@ if(USE_CUNIT)
   endif (CUNIT_FOUND)
 endif(USE_CUNIT)
 
+if(USE_TAILSCALE_IDENTITY)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(JANSSON jansson)
+  if(NOT JANSSON_FOUND)
+    message(FATAL_ERROR "USE_TAILSCALE_IDENTITY needs jansson (libjansson-dev, jansson-devel)")
+  endif(NOT JANSSON_FOUND)
+  include_directories(${JANSSON_INCLUDE_DIRS})
+  link_directories(${JANSSON_LIBRARY_DIRS})
+  set(SYSTEM_LIBRARIES ${JANSSON_LIBRARIES} ${SYSTEM_LIBRARIES})
+endif(USE_TAILSCALE_IDENTITY)
+
 gopt_test(_MSPAC_SUPPORT)
 if(_MSPAC_SUPPORT)
   find_package(WBclient ${_MSPAC_SUPPORT_REQUIRED})
@@ -1587,6 +1602,7 @@ message(STATUS "USE_DBUS = ${USE_DBUS}")
 message(STATUS "USE_GRPC = ${USE_GRPC}")
 message(STATUS "USE_CB_SIMULATOR = ${USE_CB_SIMULATOR}")
 message(STATUS "USE_MACOS_QUIRKS = ${USE_MACOS_QUIRKS}")
+message(STATUS "USE_TAILSCALE_IDENTITY = ${USE_TAILSCALE_IDENTITY}")
 message(STATUS "USE_BTRFSUTIL = ${USE_BTRFSUTIL}")
 message(STATUS "USE_NFSIDMAP = ${USE_NFSIDMAP}")
 message(STATUS "USE_RELATIVE_FILE_PATHS_IN_LOGS = ${USE_RELATIVE_FILE_PATHS_IN_LOGS}")

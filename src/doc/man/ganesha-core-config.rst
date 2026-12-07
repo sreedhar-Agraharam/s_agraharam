@@ -483,6 +483,94 @@ Active_krb5(bool, default false)
     compiled in)
 
 
+TAILSCALE {}
+--------------------------------------------------------------------------------
+
+Only when Ganesha is built with USE_TAILSCALE_IDENTITY. Gives every call from
+a tailnet peer the uid, gid and groups that an identity map assigns to who
+owns the peer's node (or to its tags), as a kernel-mode tailscaled on the same
+host reports it, whatever credentials the client sent. AUTH_SYS then needs no
+trust in the client, as with Kerberos, but with the tailnet as the
+authenticator.
+
+With Tailscale identity on, Ganesha serves only the tailnet. Interface_Name in
+NFS_CORE_PARAM must be set to the tailscale interface (usually tailscale0), or
+Ganesha does not start: that binds its TCP listeners to the interface, so a
+connection's address is that of the node at the other end, which WireGuard
+vouches for. Before identifying its first peer, Ganesha checks that the
+interface carries one of the addresses tailscaled gives this node, and refuses
+every call until it does. Every call from anything but a tailnet peer is
+refused with AUTH_TOOWEAK, whatever its credentials, and so are calls over UDP,
+whose sender cannot be checked, and to programs other than NFS (MOUNT, NLM and
+RQUOTA, so NFSv3 cannot be used). Connections through HAProxy are closed, since
+tailscaled can vouch only for the address a connection comes from. NULL calls
+are always answered.
+
+When a TCP connection is accepted, tailscaled's LocalAPI is asked whois about
+the peer's address, away from the worker threads; calls that come before it
+answers wait for it. The answer holds for the life of the connection. Calls
+from a peer whose identity is not in the map are refused with AUTH_TOOWEAK. If
+tailscaled cannot be asked, the connection is closed so the client retries.
+
+A peer is trusted only as a node of this tailnet whose own address it has.
+Nodes shared in from other tailnets are refused, as their tags are their own
+tailnet's, and so is an address that tailscaled knows only as one it proxied
+for a node, as with userspace networking.
+
+The tailnet is the only authenticator. Only AUTH_NONE and AUTH_SYS calls are
+served, with their credentials replaced; every other flavor, RPCSEC_GSS among
+them, is refused with AUTH_TOOWEAK before Ganesha looks at it, so no Kerberos
+context is set up either. Exports should have SecType = sys (or none); any krb5
+flavor in an export's SecType is never served.
+
+NFSv4 state is bound to the node that made it, by the node's stable ID, which
+stays the same when its addresses or keys change. A client ID, its sessions
+and its stateids can be used only from that node: from any other they are
+treated as if they did not exist (NFS4ERR_BADSESSION, NFS4ERR_STALE_CLIENTID,
+NFS4ERR_BAD_STATEID), even when both nodes map to the same user. A node that
+sends another's client owner gets NFS4ERR_CLID_INUSE until that client's lease
+runs out, so two machines need distinct client owners (on Linux, distinct host
+names or nfs4_unique_id). This is what SP4_MACH_CRED state protection gives,
+with the node as the machine credential, but enforced without the client asking
+for it. Only NFSv4.1 and later have sessions to tie state to, so Ganesha does
+not start unless NFS_CORE_PARAM has Protocols = 4 and NFSV4 has
+Minor_Versions = 1, 2 (or 1, or 2).
+
+The identity map is a JSON file::
+
+    {
+      "users": [
+        {"name": "alice", "uid": 1001, "gid": 1001,
+         "identities": ["alice@example.com"]},
+        {"name": "backup", "uid": 1100, "gid": 1100,
+         "identities": ["tag:backup"]}
+      ],
+      "groups": [
+        {"name": "backups", "gid": 2001, "members": ["alice", "backup"]}
+      ]
+    }
+
+A node owned by a user is known by the owner's login name, a tagged node by
+its tags, tried in order. uid 0 and gid 0 are refused, and a user can be in at
+most 16 groups. A map that fails to load is reported and the previous one kept.
+
+Enable(bool, default false)
+    Map tailnet peers' identities to credentials.
+
+Socket(path, default "/var/run/tailscale/tailscaled.sock")
+    tailscaled's LocalAPI socket.
+
+Identity_Map(path, default "/etc/ganesha/tailscale-users.json")
+    The identity map. Reloaded on SIGHUP and when it changes; the rest of this
+    block is read only at startup.
+
+Reload_Interval(uint32, range 0 to 86400, default 30)
+    Seconds between checks of the identity map for changes; 0 for none.
+
+Whois_Timeout(uint32, range 1 to 60, default 5)
+    Seconds to wait for tailscaled.
+
+
 DIRECTORY_SERVICES {}
 --------------------------------------------------------------------------------
 
@@ -600,8 +688,76 @@ macOS_quirk_pad_handles(bool, default false)
     This ignores macOS_quirks_only_for_macOS_clients and applies to every
     client, because callbacks send handles without knowing the client.
 
+macOS_quirk_rebind_backchannel(bool, default false)
+    Works around a macOS bug. macOS has no BIND_CONN_TO_SESSION, so after
+    it reconnects, its session has no backchannel and SEQUENCE answers
+    carry SEQ4_STATUS_CB_PATH_DOWN. macOS then creates a new session, and
+    the replies to requests it resends on the old session fail with
+    NFS4ERR_BADSESSION. That sends macOS into state recovery, which waits
+    on those same requests, so the mount hangs. When set, a SEQUENCE for a
+    session that has lost its backchannel binds the backchannel to the
+    connection the SEQUENCE came on. Follows
+    macOS_quirks_only_for_macOS_clients.
+
+macOS_quirk_late_reclaim(bool, default false)
+    Works around a macOS bug. After a server restart, macOS sends
+    RECLAIM_COMPLETE before it reclaims its state, so its reclaims get
+    NFS4ERR_NO_GRACE and it loses every file that held a byte-range lock or
+    a deny-mode open. When set, the first RECLAIM_COMPLETE of a client in
+    the recovery records is not counted toward ending grace early, and
+    until the client sends another (macOS does when it has reclaimed),
+    its NFSv4.1 OPEN with CLAIM_PREVIOUS is accepted while the server is
+    in its grace period. Lock reclaims are already accepted in that case.
+    The second RECLAIM_COMPLETE is counted, and still gets
+    NFS4ERR_COMPLETE_ALREADY. A client that never sends the second keeps
+    grace from ending early, so grace then lasts its full length. Follows
+    macOS_quirks_only_for_macOS_clients.
+
+macOS_quirk_free_anonymous_stateid(bool, default false)
+    Works around a macOS bug. When a lock owner's first LOCK fails (for
+    example with NFS4ERR_OPENMODE, when flock() or O_EXLOCK asks for an
+    exclusive lock on a file opened read-only, as Microsoft Word does), the
+    owner never gets a stateid from the server, and macOS still sends
+    FREE_STATEID for it with the anonymous (all-zero) stateid when the file
+    is closed. The
+    NFS4ERR_BAD_STATEID reply sends macOS into state recovery, which waits on
+    the close still in progress, so the mount hangs. When set, FREE_STATEID
+    of the anonymous stateid succeeds, since it frees nothing. Follows
+    macOS_quirks_only_for_macOS_clients.
+
 Delegations(bool, default false)
     Whether to allow delegations.
+
+Allow_Write_Lock_On_Read_Open(bool, default false)
+    Lets a client take an exclusive lock on a file it has opened read-only.
+
+    An exclusive lock (a "write lock" in NFS) only stops others from locking
+    the file. It does not let the client write. Writes through a read-only
+    open are still refused.
+
+    NFS clients turn flock() into a lock on the whole file, so an exclusive
+    flock() becomes a write lock. macOS allows an exclusive flock() on a file
+    opened read-only, and Microsoft Word for Mac relies on that. When the
+    lock is refused, Word opens the document read-only.
+
+    By default Ganesha refuses the lock, as POSIX does for fcntl() locks.
+    When this option is set, Ganesha grants the lock if the user has
+    permission to write the file and the export gives the client write
+    access.
+
+    The permission check is needed because POSIX only lets a program hold an
+    exclusive lock on a file it has opened for writing. To hold the lock,
+    Ganesha opens the file again for each lock state, read-write,
+    separately from the client's read-only open. That open only succeeds if
+    the user has permission to write the file.
+
+    The VFS, CEPH, GPFS, SaunaFS and LizardFS FSALs open the file this way.
+    FSAL_GLUSTER instead locks through the client's read-only open, so
+    Gluster may still refuse the lock. The MEM, RGW and PROXY_V4 FSALs
+    don't support locks.
+
+    RFC 8881 (section 18.10.4) leaves it to the server whether to grant
+    this lock.
 
 Deleg_Recall_Retry_Delay(uint32_t, range 0 to 10, default 1)
     Delay after which server will retry a recall in case of failures

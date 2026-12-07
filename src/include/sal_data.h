@@ -173,6 +173,12 @@ typedef struct nfs41_cb_session_slot {
 enum {
 	session_bc_up = 0x01,
 	session_bc_fault = 0x02, /* not actually used anywhere */
+#ifdef USE_MACOS_QUIRKS
+	/* A backchannel was ever set up. Only recorded while
+	 * macOS_quirk_rebind_backchannel is set, and only it reads this.
+	 * @todo Remove once macOS is fixed. */
+	session_bc_wanted = 0x04,
+#endif
 };
 
 /**
@@ -790,6 +796,9 @@ struct nfs_client_id_t {
 	/* @todo Remove with the last macOS quirk. */
 	bool cid_macos; /*< The client gave apple.com as its implementation
 			    domain in EXCHANGE_ID */
+	/** Its first RECLAIM_COMPLETE is not counted toward lifting grace,
+	    and its reclaims are still accepted (macOS_quirk_late_reclaim) */
+	bool cid_reclaim_complete_uncounted;
 #endif
 
 	uint32_t curr_deleg_grants; /* current num of delegations owned by

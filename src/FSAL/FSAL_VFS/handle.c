@@ -116,6 +116,8 @@ void free_vfs_fsal_obj_handle(struct vfs_fsal_obj_handle **hdl_ref)
 	struct vfs_fsal_obj_handle *myself = *hdl_ref;
 	object_file_type_t type = myself->obj_handle.type;
 
+	vfs_sub_free_handle(myself);
+
 	if (type == SYMBOLIC_LINK) {
 		gsh_free(myself->u.symlink.link_content, MEM_COMP_FSAL);
 	} else if (type == REGULAR_FILE) {
@@ -1415,7 +1417,13 @@ out:
 #ifndef HAS_DOFF
 #define BUF_SIZE sizeof(struct dirent)
 #else
-#define BUF_SIZE 1024
+/*
+ * The size glibc's readdir() uses. vfs_readents() (getdents64() on Linux,
+ * getdirentries() on FreeBSD) fails with EINVAL if the next entry doesn't
+ * fit, so the buffer must also hold an entry with a name as long as
+ * FSAL_VFS advertises (VFS_MAX_NAME_LEN).
+ */
+#define BUF_SIZE 32768
 #endif
 /**
  * read_dirents

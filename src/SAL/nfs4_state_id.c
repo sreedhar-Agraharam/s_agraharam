@@ -61,6 +61,7 @@
 #include "sal_functions.h"
 #include "nfs_proto_tools.h"
 #include "city.h"
+#include "nfs_creds.h"
 
 #include "gsh_lttng/gsh_lttng.h"
 #if defined(USE_LTTNG) && !defined(LTTNG_PARSING)
@@ -973,12 +974,13 @@ nfsstat4 nfs4_check_stateid_acquire_state_lock(
 		str_valid = true;
 	}
 
-	LogFullDebug(COMPONENT_STATE, "Check %s stateid flags%s%s%s%s%s%s", tag,
-		     flags & STATEID_SPECIAL_ALL_0 ? " ALL_0" : "",
+	LogFullDebug(COMPONENT_STATE, "Check %s stateid flags%s%s%s%s%s%s%s",
+		     tag, flags & STATEID_SPECIAL_ALL_0 ? " ALL_0" : "",
 		     flags & STATEID_SPECIAL_ALL_1 ? " ALL_1" : "",
 		     flags & STATEID_SPECIAL_CURRENT ? " CURRENT" : "",
 		     flags & STATEID_SPECIAL_CLOSE_40 ? " CLOSE_40" : "",
 		     flags & STATEID_SPECIAL_CLOSE_41 ? " CLOSE_41" : "",
+		     flags & STATEID_SPECIAL_OLD_LAYOUT ? " OLD_LAYOUT" : "",
 		     flags == 0 ? " NONE" : "");
 
 	status = check_special_stateid(stateid, data, flags, tag,
@@ -1167,6 +1169,17 @@ nfsstat4 nfs4_check_stateid_acquire_state_lock(
 		}
 	}
 
+#ifdef USE_TRANSPORT_IDENTITY
+	/* Refuse a stateid of a client made from another machine as if it did
+	 * not exist
+	 */
+	pclientid = owner2->so_owner.so_nfs4_owner.so_clientrec;
+	if (!nfs_client_transport_ok(pclientid, &data->credential, tag)) {
+		status = NFS4ERR_BAD_STATEID;
+		goto failure;
+	}
+#endif
+
 	/* Now, if this lease is not already reserved, reserve it */
 	if (data->preserved_clientid !=
 	    owner2->so_owner.so_nfs4_owner.so_clientrec) {
@@ -1216,6 +1229,20 @@ nfsstat4 nfs4_check_stateid_acquire_state_lock(
 	    (stateid->seqid != 0)) {
 		/* Check seqid in stateid */
 
+		/*
+		 * A layout stateid never carries seqid zero (RFC 5661 12.5.3).
+		 */
+		if (state2->state_type == STATE_TYPE_LAYOUT &&
+		    stateid->seqid == 0) {
+			if (str_valid)
+				LogDebug(
+					COMPONENT_STATE,
+					"Check %s stateid found layout stateid %s with seqid zero",
+					tag, str);
+			status = NFS4ERR_BAD_STATEID;
+			goto failure;
+		}
+
 		/**
 		 * @todo Eventually all checks of the seqid should be migrated
 		 *       to be done under the seqid_mutex.
@@ -1227,7 +1254,15 @@ nfsstat4 nfs4_check_stateid_acquire_state_lock(
 		 *            as good enough and maybe makes pynfs happy.
 		 */
 		diff = stateid->seqid - state2->state_seqid;
-		if (diff < 0) {
+		if (diff < 0 && (flags & STATEID_SPECIAL_OLD_LAYOUT) != 0 &&
+		    state2->state_type == STATE_TYPE_LAYOUT) {
+			/* Parallel layout ops (RFC 5661 12.5.5.2.1.4) */
+			if (str_valid)
+				LogDebug(
+					COMPONENT_STATE,
+					"Check %s stateid accepted old layout stateid %s",
+					tag, str);
+		} else if (diff < 0) {
 			/* if this is NFSv4.0 and stateid's seqid is one less
 			 * than current AND if owner_seqid is current
 			 * pass state back to allow replay check

@@ -735,10 +735,27 @@ typedef struct nfs_version4_parameter {
 	    macOS_quirk_pad_handles.
 	    @todo Remove once macOS is fixed. */
 	bool macos_quirk_pad_handles;
+	/** Rebind a lost backchannel to the connection a SEQUENCE comes on.
+	    Settable with macOS_quirk_rebind_backchannel.
+	    @todo Remove once macOS is fixed. */
+	bool macos_quirk_rebind_backchannel;
+	/** Don't count a client's first RECLAIM_COMPLETE toward lifting
+	    grace, and accept its NFSv4.1 reclaims until its second.
+	    Settable with macOS_quirk_late_reclaim.
+	    @todo Remove once macOS is fixed. */
+	bool macos_quirk_late_reclaim;
+	/** Accept FREE_STATEID of the anonymous (all-zero) stateid.
+	    Settable with macOS_quirk_free_anonymous_stateid.
+	    @todo Remove once macOS is fixed. */
+	bool macos_quirk_free_anonymous_stateid;
 #endif
 	/** Whether to allow delegations. Defaults to false and settable
 	    with Delegations */
 	bool allow_delegations;
+	/** Whether to grant a WRITE (exclusive) lock on a read-only open,
+	    if the user has write permission on the file. Defaults to false
+	    and settable with Allow_Write_Lock_On_Read_Open. */
+	bool allow_write_lock_on_read_open;
 	/** Delay after which server will retry a recall in case of failures */
 	uint32_t deleg_recall_retry_delay;
 	/** support for OPEN4_RESULT_PRESERVE_UNLINKED */

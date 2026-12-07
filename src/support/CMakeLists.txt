@@ -106,7 +106,15 @@ SET(support_STAT_SRCS
    nfs4_fs_locations.c
    xprt_handler.c
    ip_utils.c
+   transport_identity.c
 )
+
+if(USE_TAILSCALE_IDENTITY)
+  set(support_STAT_SRCS
+    ${support_STAT_SRCS}
+    tailscale_identity.c
+    )
+endif(USE_TAILSCALE_IDENTITY)
 
 if(ERROR_INJECTION)
   set(support_STAT_SRCS

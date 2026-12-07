@@ -69,7 +69,7 @@ static struct vfs_fsal_module VFS = {
 		.fs_info = {
 			.maxfilesize = INT64_MAX,
 			.maxlink = _POSIX_LINK_MAX,
-			.maxnamelen = 1024,
+			.maxnamelen = VFS_MAX_NAME_LEN,
 			.maxpathlen = 1024,
 			.no_trunc = true,
 			.chown_restricted = true,
@@ -109,6 +109,8 @@ static struct config_item vfs_params[] = {
 	CONF_ITEM_BOOL("only_one_user", false, vfs_fsal_module, only_one_user),
 	CONF_ITEM_BOOL("named_attr", false, vfs_fsal_module,
 		       module.fs_info.named_attr),
+	CONF_ITEM_BOOL("notify_local_changes", false, vfs_fsal_module,
+		       notify_local_changes),
 	CONFIG_EOL
 };
 

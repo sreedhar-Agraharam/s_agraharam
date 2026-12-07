@@ -3,6 +3,7 @@ The following config blocks exist:
 NFS_CORE_PARAM {}
 NFS_IP_NAME {}
 NFS_KRB5 {}
+TAILSCALE {}
 NFSV4 {}
 EXPORT_DEFAULTS {}
 EXPORT_DEFAULTS { CLIENT  {} }
@@ -293,6 +294,21 @@ NFS_KRB5 {}
 
 	Active_krb5(bool, default true)
 
+TAILSCALE {}
+------------
+
+	Only when built with USE_TAILSCALE_IDENTITY.
+
+	Enable(bool, default false)
+
+	Socket(path, default "/var/run/tailscale/tailscaled.sock")
+
+	Identity_Map(path, default "/etc/ganesha/tailscale-users.json")
+
+	Reload_Interval(uint32, range 0 to 86400, default 30)
+
+	Whois_Timeout(uint32, range 1 to 60, default 5)
+
 
 NFSV4 {}
 --------
@@ -325,7 +341,18 @@ NFSV4 {}
 	macOS_quirk_pad_handles(bool, default false)
 		* macOS client workaround; see ganesha-core-config(8).
 
+	macOS_quirk_rebind_backchannel(bool, default false)
+		* macOS client workaround; see ganesha-core-config(8).
+
+	macOS_quirk_late_reclaim(bool, default false)
+		* macOS client workaround; see ganesha-core-config(8).
+
+	macOS_quirk_free_anonymous_stateid(bool, default false)
+		* macOS client workaround; see ganesha-core-config(8).
+
 	Delegations(bool, default false)
+
+	Allow_Write_Lock_On_Read_Open(bool, default false)
 
 	Deleg_Recall_Retry_Delay(uint32_t, range 0 to 10, default 1)
 
@@ -1312,6 +1339,15 @@ VFS {}
 	named_attr(bool, default false)
 		* NFSv4 named attributes, stored as "user." extended
 		  attributes. Linux only; see ganesha-vfs-config(8).
+
+	notify_local_changes(bool, default false)
+		* Linux only. Watch cached directories with fanotify, and
+		  drop cached objects that other processes (Samba, a shell)
+		  change, so NFS clients see those changes at once. Needs
+		  Linux 5.13 or later. Each directory uses one fanotify
+		  mark, up to fs.fanotify.max_user_marks. Some container
+		  runtimes' seccomp profiles block fanotify_init; see
+		  ganesha-vfs-config(8).
 
 XFS {}
 ------
