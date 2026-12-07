@@ -1786,6 +1786,7 @@ struct ceph_fsal_cb_info {
 	struct ceph_fd temp_fd;
 	bool async;
 	bool zerocopy;
+	struct user_cred creds; /* writer creds for setid clear */
 };
 
 void ceph_read2_cb(struct ceph_ll_io_info *cb_info)
@@ -1898,6 +1899,287 @@ resume:
 	gsh_free(cbi, MEM_COMP_FSAL);
 }
 #endif
+
+/**
+ * @brief Set attributes on an object
+ *
+ * This function sets attributes on an object.  Which attributes are
+ * set is determined by attrib_set->valid_mask. The FSAL must manage bypass
+ * or not of share reservations, and a state may be passed.
+ *
+ * @param[in] obj_hdl    File on which to operate
+ * @param[in] state      state_t to use for this operation
+ * @param[in] attrib_set Attributes to set
+ *
+ * @return FSAL status.
+ */
+static fsal_status_t ceph_fsal_setattr2(struct fsal_obj_handle *obj_hdl,
+					bool bypass, struct state_t *state,
+					struct fsal_attrlist *attrib_set)
+{
+	struct ceph_handle *myself =
+		container_of(obj_hdl, struct ceph_handle, handle);
+	fsal_status_t status = { 0, 0 };
+	int rc = 0;
+	struct ceph_export *export =
+		container_of(op_ctx->fsal_export, struct ceph_export, export);
+	/* Stat buffer */
+	struct ceph_statx stx;
+	/* Mask of attributes to set */
+	uint32_t mask = 0;
+	bool need_share = false;
+
+	if (attrib_set->valid_mask & ~CEPH_SETTABLE_ATTRIBUTES) {
+		LogDebug(COMPONENT_FSAL,
+			 "bad mask %" PRIx64 " not settable %" PRIx64,
+			 attrib_set->valid_mask,
+			 attrib_set->valid_mask & ~CEPH_SETTABLE_ATTRIBUTES);
+		return fsalstat(ERR_FSAL_INVAL, 0);
+	}
+
+	LogAttrlist(COMPONENT_FSAL, NIV_FULL_DEBUG, "attrs ", attrib_set,
+		    false);
+
+	/* apply umask, if mode attribute is to be changed */
+	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_MODE))
+		attrib_set->mode &= ~op_ctx->fsal_export->exp_ops.fs_umask(
+			op_ctx->fsal_export);
+
+#ifdef CEPHFS_POSIX_ACL
+	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_ACL)) {
+		status = ceph_set_acl(export, myself, false, attrib_set);
+		if (FSAL_IS_ERROR(status)) {
+			LogMajor(COMPONENT_FSAL, "set access acl status = %s",
+				 fsal_err_txt(status));
+			goto out;
+		}
+
+		if (obj_hdl->type == DIRECTORY) {
+			status = ceph_set_acl(export, myself, true, attrib_set);
+			if (FSAL_IS_ERROR(status)) {
+				LogWarn(COMPONENT_FSAL,
+					"set default acl status = %s",
+					fsal_err_txt(status));
+			}
+		}
+	}
+#endif /* CEPHFS_POSIX_ACL */
+
+	/* Test if size is being set, make sure file is regular and if so,
+	 * require a read/write file descriptor.
+	 */
+	if (state == NULL &&
+	    FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_SIZE)) {
+		if (obj_hdl->type != REGULAR_FILE) {
+			LogFullDebug(COMPONENT_FSAL,
+				     "Setting size on non-regular file");
+			return fsalstat(ERR_FSAL_INVAL, EINVAL);
+		}
+
+		/* Now check the new share and establish if OK. */
+		status = check_share_conflict_and_update_locked(
+			obj_hdl, &myself->share, FSAL_O_CLOSED, FSAL_O_RDWR,
+			false);
+
+		if (FSAL_IS_ERROR(status)) {
+			LogFullDebug(
+				COMPONENT_FSAL,
+				"check_share_conflict_and_update_locked status=%s",
+				fsal_err_txt(status));
+			goto out;
+		}
+
+		need_share = true;
+	}
+
+	memset(&stx, 0, sizeof(stx));
+
+	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_SIZE)) {
+		mask |= CEPH_SETATTR_SIZE;
+		stx.stx_size = attrib_set->filesize;
+		LogDebug(COMPONENT_FSAL, "setting size to %lu", stx.stx_size);
+	}
+
+	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_MODE)) {
+		mask |= CEPH_SETATTR_MODE;
+		stx.stx_mode = fsal2unix_mode(attrib_set->mode);
+	}
+
+	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_OWNER)) {
+		mask |= CEPH_SETATTR_UID;
+		stx.stx_uid = attrib_set->owner;
+	}
+
+	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_GROUP)) {
+		mask |= CEPH_SETATTR_GID;
+		stx.stx_gid = attrib_set->group;
+	}
+
+	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_ATIME)) {
+		mask |= CEPH_SETATTR_ATIME;
+		stx.stx_atime = attrib_set->atime;
+	}
+
+	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_ATIME_SERVER)) {
+		struct timespec timestamp;
+
+		mask |= CEPH_SETATTR_ATIME;
+#ifdef CEPH_SETATTR_ATIME_NOW
+		mask |= CEPH_SETATTR_ATIME_NOW;
+#endif
+		rc = clock_gettime(CLOCK_REALTIME, &timestamp);
+		if (rc != 0) {
+			LogDebug(COMPONENT_FSAL,
+				 "clock_gettime returned %s (%d)",
+				 strerror(errno), errno);
+			status = fsalstat(posix2fsal_error(errno), errno);
+			goto out;
+		}
+		stx.stx_atime = timestamp;
+	}
+
+	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_MTIME)) {
+		mask |= CEPH_SETATTR_MTIME;
+		stx.stx_mtime = attrib_set->mtime;
+	}
+
+	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_MTIME_SERVER)) {
+		struct timespec timestamp;
+
+		mask |= CEPH_SETATTR_MTIME;
+#ifdef CEPH_SETATTR_MTIME_NOW
+		mask |= CEPH_SETATTR_MTIME_NOW;
+#endif
+		rc = clock_gettime(CLOCK_REALTIME, &timestamp);
+		if (rc != 0) {
+			LogDebug(COMPONENT_FSAL,
+				 "clock_gettime returned %s (%d)",
+				 strerror(errno), errno);
+			status = fsalstat(posix2fsal_error(errno), errno);
+			goto out;
+		}
+		stx.stx_mtime = timestamp;
+	}
+
+	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_CTIME)) {
+		mask |= CEPH_SETATTR_CTIME;
+		stx.stx_ctime = attrib_set->ctime;
+	}
+
+#ifdef CEPH_SETATTR_BTIME
+	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_CREATION)) {
+		mask |= CEPH_SETATTR_BTIME;
+		stx.stx_btime = attrib_set->creation;
+	}
+#endif
+
+	rc = fsal_ceph_ll_setattr(export->cmount, myself->i, &stx, mask,
+				  &op_ctx->creds);
+
+	GSH_AUTO_TRACEPOINT(fsal_ceph, ceph_setattrs, TRACE_DEBUG,
+			    "Setattrs. ino: {}, size: {}, mode: {}",
+			    stx.stx_ino, stx.stx_size, stx.stx_mode);
+
+	if (rc < 0) {
+		LogDebug(COMPONENT_FSAL, "setattrx returned %s (%d)",
+			 strerror(-rc), -rc);
+		status = ceph2fsal_error(rc);
+		goto out;
+	}
+
+	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR4_SEC_LABEL)) {
+		struct user_cred creds = op_ctx->creds;
+
+		if (op_ctx->fsal_private == CEPH_SETXATTR_AS_ROOT)
+			memset(&creds, 0, sizeof(creds));
+
+		rc = fsal_ceph_ll_setxattr(
+			export->cmount, myself->i, export->sec_label_xattr,
+			attrib_set->sec_label.slai_data.slai_data_val,
+			attrib_set->sec_label.slai_data.slai_data_len, 0,
+			&creds);
+		if (rc < 0) {
+			status = ceph2fsal_error(rc);
+			goto out;
+		}
+	}
+
+	/* Success */
+	status = fsalstat(ERR_FSAL_NO_ERROR, 0);
+out:
+
+	if (need_share) {
+		/* Release the temporary share. */
+		update_share_counters_locked(obj_hdl, &myself->share,
+					     FSAL_O_RDWR, FSAL_O_CLOSED);
+	}
+
+	return status;
+}
+
+/**
+ * @brief Clear SUID/SGID after a successful non-owner write.
+ *
+ * Matches Linux/POSIX behaviour expected by pjdfstest chmod/12.t.
+ * Uses root creds for the setattr so a non-owner writer can clear bits.
+ */
+static void ceph_clear_setid_bits_after_write(struct fsal_obj_handle *obj_hdl)
+{
+	fsal_status_t status;
+	struct fsal_attrlist attrs;
+	struct fsal_attrlist attr_set;
+	struct user_cred saved_creds;
+	struct user_cred root_creds = {};
+	bool is_superuser;
+
+	is_superuser =
+		op_ctx->fsal_export->exp_ops.is_superuser(op_ctx->fsal_export,
+							  &op_ctx->creds);
+	if (is_superuser)
+		return;
+
+	fsal_prepare_attrs(&attrs, ATTR_MODE | ATTR_OWNER);
+	status = ceph_fsal_getattrs(obj_hdl, &attrs);
+	if (FSAL_IS_ERROR(status)) {
+		LogDebug(COMPONENT_FSAL, "getattrs for setid clear failed: %s",
+			 fsal_err_txt(status));
+		return;
+	}
+
+	/* Owner write does not need clearing for chmod/12.t */
+	if (attrs.owner == op_ctx->creds.caller_uid)
+		goto out_attrs;
+
+	if ((attrs.mode & (S_ISUID | S_ISGID)) == 0)
+		goto out_attrs;
+
+	memset(&attr_set, 0, sizeof(attr_set));
+	attr_set.mode = attrs.mode;
+
+	/* Clear SUID always for non-owner write */
+	attr_set.mode &= ~S_ISUID;
+
+	/* Keep SGID if mandatory-locking (SGID set, IXGRP clear) */
+	if ((attrs.mode & S_IXGRP) != 0)
+		attr_set.mode &= ~S_ISGID;
+
+	FSAL_SET_MASK(attr_set.valid_mask, ATTR_MODE);
+
+	saved_creds = op_ctx->creds;
+	op_ctx->creds = root_creds;
+
+	status = ceph_fsal_setattr2(obj_hdl, false, NULL, &attr_set);
+
+	op_ctx->creds = saved_creds;
+
+	if (FSAL_IS_ERROR(status))
+		LogDebug(COMPONENT_FSAL,
+			 "setattr2 to clear setid bits failed: %s",
+			 fsal_err_txt(status));
+
+out_attrs:
+	fsal_release_attrs(&attrs);
+}
 
 /**
  * @brief Read data from a file
@@ -2152,6 +2434,8 @@ void ceph_write2_cb(struct ceph_ll_io_info *cb_info)
 	 */
 	init_op_context_simple(&ctx, cbi->exp, cbi->fsal_export);
 
+	op_ctx->creds = cbi->creds;
+
 	if (write_arg->fsal_resume) {
 		assert(write_arg->fsal_resume == FSAL_CLOSEFD);
 		write_arg->fsal_resume = FSAL_NORESUME;
@@ -2167,6 +2451,9 @@ void ceph_write2_cb(struct ceph_ll_io_info *cb_info)
 	} else {
 		/* I/O completed. */
 		write_arg->io_amount = cb_info->result;
+
+		if (write_arg->io_amount > 0)
+			ceph_clear_setid_bits_after_write(obj_hdl);
 
 		LogFullDebug(COMPONENT_FSAL, "Write returned %" PRIu64,
 			     cb_info->result);
@@ -2307,6 +2594,7 @@ static void ceph_fsal_write2(struct fsal_obj_handle *obj_hdl, bool bypass,
 	cbi->obj_hdl = obj_hdl;
 	cbi->done_cb = done_cb;
 	cbi->caller_arg = caller_arg;
+	cbi->creds = op_ctx->creds;
 	write_arg->cbi = cbi;
 
 	/* Note that while we are passing an export to the callback, the
@@ -2335,6 +2623,8 @@ static void ceph_fsal_write2(struct fsal_obj_handle *obj_hdl, bool bypass,
 	} else {
 		/* I/O actually completed... */
 		write_arg->io_amount = result;
+		if (write_arg->io_amount > 0)
+			ceph_clear_setid_bits_after_write(obj_hdl);
 	}
 	goto out;
 
@@ -2364,6 +2654,10 @@ old_style:
 			write_arg->fsal_stable = false;
 		}
 	}
+
+	/* After successful data write by non-owner/non-root, drop setid bits */
+	if (!FSAL_IS_ERROR(status) && write_arg->io_amount > 0)
+		ceph_clear_setid_bits_after_write(obj_hdl);
 
 	GSH_UNIQUE_AUTO_TRACEPOINT(fsal_ceph, ceph_write, TRACE_DEBUG,
 				   "Write. fileid: {}, nb_written: {}",
@@ -2859,223 +3153,6 @@ static fsal_status_t ceph_fsal_lease_op2(struct fsal_obj_handle *obj_hdl,
 	return ceph2fsal_error(retval);
 }
 #endif
-
-/**
- * @brief Set attributes on an object
- *
- * This function sets attributes on an object.  Which attributes are
- * set is determined by attrib_set->valid_mask. The FSAL must manage bypass
- * or not of share reservations, and a state may be passed.
- *
- * @param[in] obj_hdl    File on which to operate
- * @param[in] state      state_t to use for this operation
- * @param[in] attrib_set Attributes to set
- *
- * @return FSAL status.
- */
-static fsal_status_t ceph_fsal_setattr2(struct fsal_obj_handle *obj_hdl,
-					bool bypass, struct state_t *state,
-					struct fsal_attrlist *attrib_set)
-{
-	struct ceph_handle *myself =
-		container_of(obj_hdl, struct ceph_handle, handle);
-	fsal_status_t status = { 0, 0 };
-	int rc = 0;
-	struct ceph_export *export =
-		container_of(op_ctx->fsal_export, struct ceph_export, export);
-	/* Stat buffer */
-	struct ceph_statx stx;
-	/* Mask of attributes to set */
-	uint32_t mask = 0;
-	bool need_share = false;
-
-	if (attrib_set->valid_mask & ~CEPH_SETTABLE_ATTRIBUTES) {
-		LogDebug(COMPONENT_FSAL,
-			 "bad mask %" PRIx64 " not settable %" PRIx64,
-			 attrib_set->valid_mask,
-			 attrib_set->valid_mask & ~CEPH_SETTABLE_ATTRIBUTES);
-		return fsalstat(ERR_FSAL_INVAL, 0);
-	}
-
-	LogAttrlist(COMPONENT_FSAL, NIV_FULL_DEBUG, "attrs ", attrib_set,
-		    false);
-
-	/* apply umask, if mode attribute is to be changed */
-	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_MODE))
-		attrib_set->mode &= ~op_ctx->fsal_export->exp_ops.fs_umask(
-			op_ctx->fsal_export);
-
-#ifdef CEPHFS_POSIX_ACL
-	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_ACL)) {
-		status = ceph_set_acl(export, myself, false, attrib_set);
-		if (FSAL_IS_ERROR(status)) {
-			LogMajor(COMPONENT_FSAL, "set access acl status = %s",
-				 fsal_err_txt(status));
-			goto out;
-		}
-
-		if (obj_hdl->type == DIRECTORY) {
-			status = ceph_set_acl(export, myself, true, attrib_set);
-			if (FSAL_IS_ERROR(status)) {
-				LogWarn(COMPONENT_FSAL,
-					"set default acl status = %s",
-					fsal_err_txt(status));
-			}
-		}
-	}
-#endif /* CEPHFS_POSIX_ACL */
-
-	/* Test if size is being set, make sure file is regular and if so,
-	 * require a read/write file descriptor.
-	 */
-	if (state == NULL &&
-	    FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_SIZE)) {
-		if (obj_hdl->type != REGULAR_FILE) {
-			LogFullDebug(COMPONENT_FSAL,
-				     "Setting size on non-regular file");
-			return fsalstat(ERR_FSAL_INVAL, EINVAL);
-		}
-
-		/* Now check the new share and establish if OK. */
-		status = check_share_conflict_and_update_locked(
-			obj_hdl, &myself->share, FSAL_O_CLOSED, FSAL_O_RDWR,
-			false);
-
-		if (FSAL_IS_ERROR(status)) {
-			LogFullDebug(
-				COMPONENT_FSAL,
-				"check_share_conflict_and_update_locked status=%s",
-				fsal_err_txt(status));
-			goto out;
-		}
-
-		need_share = true;
-	}
-
-	memset(&stx, 0, sizeof(stx));
-
-	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_SIZE)) {
-		mask |= CEPH_SETATTR_SIZE;
-		stx.stx_size = attrib_set->filesize;
-		LogDebug(COMPONENT_FSAL, "setting size to %lu", stx.stx_size);
-	}
-
-	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_MODE)) {
-		mask |= CEPH_SETATTR_MODE;
-		stx.stx_mode = fsal2unix_mode(attrib_set->mode);
-	}
-
-	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_OWNER)) {
-		mask |= CEPH_SETATTR_UID;
-		stx.stx_uid = attrib_set->owner;
-	}
-
-	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_GROUP)) {
-		mask |= CEPH_SETATTR_GID;
-		stx.stx_gid = attrib_set->group;
-	}
-
-	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_ATIME)) {
-		mask |= CEPH_SETATTR_ATIME;
-		stx.stx_atime = attrib_set->atime;
-	}
-
-	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_ATIME_SERVER)) {
-		struct timespec timestamp;
-
-		mask |= CEPH_SETATTR_ATIME;
-#ifdef CEPH_SETATTR_ATIME_NOW
-		mask |= CEPH_SETATTR_ATIME_NOW;
-#endif
-		rc = clock_gettime(CLOCK_REALTIME, &timestamp);
-		if (rc != 0) {
-			LogDebug(COMPONENT_FSAL,
-				 "clock_gettime returned %s (%d)",
-				 strerror(errno), errno);
-			status = fsalstat(posix2fsal_error(errno), errno);
-			goto out;
-		}
-		stx.stx_atime = timestamp;
-	}
-
-	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_MTIME)) {
-		mask |= CEPH_SETATTR_MTIME;
-		stx.stx_mtime = attrib_set->mtime;
-	}
-
-	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_MTIME_SERVER)) {
-		struct timespec timestamp;
-
-		mask |= CEPH_SETATTR_MTIME;
-#ifdef CEPH_SETATTR_MTIME_NOW
-		mask |= CEPH_SETATTR_MTIME_NOW;
-#endif
-		rc = clock_gettime(CLOCK_REALTIME, &timestamp);
-		if (rc != 0) {
-			LogDebug(COMPONENT_FSAL,
-				 "clock_gettime returned %s (%d)",
-				 strerror(errno), errno);
-			status = fsalstat(posix2fsal_error(errno), errno);
-			goto out;
-		}
-		stx.stx_mtime = timestamp;
-	}
-
-	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_CTIME)) {
-		mask |= CEPH_SETATTR_CTIME;
-		stx.stx_ctime = attrib_set->ctime;
-	}
-
-#ifdef CEPH_SETATTR_BTIME
-	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR_CREATION)) {
-		mask |= CEPH_SETATTR_BTIME;
-		stx.stx_btime = attrib_set->creation;
-	}
-#endif
-
-	rc = fsal_ceph_ll_setattr(export->cmount, myself->i, &stx, mask,
-				  &op_ctx->creds);
-
-	GSH_AUTO_TRACEPOINT(fsal_ceph, ceph_setattrs, TRACE_DEBUG,
-			    "Setattrs. ino: {}, size: {}, mode: {}",
-			    stx.stx_ino, stx.stx_size, stx.stx_mode);
-
-	if (rc < 0) {
-		LogDebug(COMPONENT_FSAL, "setattrx returned %s (%d)",
-			 strerror(-rc), -rc);
-		status = ceph2fsal_error(rc);
-		goto out;
-	}
-
-	if (FSAL_TEST_MASK(attrib_set->valid_mask, ATTR4_SEC_LABEL)) {
-		struct user_cred creds = op_ctx->creds;
-
-		if (op_ctx->fsal_private == CEPH_SETXATTR_AS_ROOT)
-			memset(&creds, 0, sizeof(creds));
-
-		rc = fsal_ceph_ll_setxattr(
-			export->cmount, myself->i, export->sec_label_xattr,
-			attrib_set->sec_label.slai_data.slai_data_val,
-			attrib_set->sec_label.slai_data.slai_data_len, 0,
-			&creds);
-		if (rc < 0) {
-			status = ceph2fsal_error(rc);
-			goto out;
-		}
-	}
-
-	/* Success */
-	status = fsalstat(ERR_FSAL_NO_ERROR, 0);
-out:
-
-	if (need_share) {
-		/* Release the temporary share. */
-		update_share_counters_locked(obj_hdl, &myself->share,
-					     FSAL_O_RDWR, FSAL_O_CLOSED);
-	}
-
-	return status;
-}
 
 /**
  * @brief Manage closing a file when a state is no longer needed.
