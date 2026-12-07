@@ -161,6 +161,10 @@ struct ceph_export {
 	char *cmount_path; /* path to cmount at */
 	int64_t fscid; /* Cluster fsid for named fs' */
 	bool use_acl; /* indicate ACL is supported */
+#ifdef CEPH_PNFS
+	bool pnfs_mds_enabled; /*< export advertises files-layout MDS */
+	bool pnfs_ds_enabled; /*< export registered as files-layout DS */
+#endif /* CEPH_PNFS */
 };
 
 struct ceph_fd {
@@ -224,7 +228,7 @@ struct ceph_handle {
  */
 
 struct ds_wire {
-	struct wire_handle wire; /*< All the information of a regular handle */
+	struct ceph_host_handle hhdl; /* Host handle identifying the inode */
 	struct ceph_file_layout layout; /*< Layout information */
 	uint64_t snapseq; /*< And a single entry giving a degenerate
 			      snaprealm. */
@@ -232,13 +236,13 @@ struct ds_wire {
 
 /**
  * The full, 'private' DS (data server) handle
+ * Historically tracked a "connected" flag for ceph_ll_connectable_m, which
+ * no longer exists. DS ops now resolve Inode * from wire.hhdl on demand.
  */
 
 struct ds {
 	struct fsal_ds_handle ds; /*< Public DS handle */
 	struct ds_wire wire; /*< Wire data */
-	bool connected; /*< True if the handle has been connected
-				   (in Ceph) */
 };
 
 #endif /* CEPH_PNFS */
@@ -289,6 +293,7 @@ void export_ops_init(struct export_ops *ops);
 void handle_ops_init(struct fsal_obj_ops *ops);
 #ifdef CEPH_PNFS
 void pnfs_ds_ops_init(struct fsal_pnfs_ds_ops *ops);
+void fsal_ops_pnfs(struct fsal_ops *ops);
 void export_ops_pnfs(struct export_ops *ops);
 void handle_ops_pnfs(struct fsal_obj_ops *ops);
 #endif /* CEPH_PNFS */
